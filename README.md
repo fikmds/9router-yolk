@@ -125,8 +125,16 @@ adalah fallback/rollback, bukan satu-satunya versi yang bisa jalan.
   jauh lebih cepat. Selama switch dari menu router mati,
   tunnel dibiarkan hidup.
 - Menu `upgrade` me-restart router saja; tunnel dibiarkan hidup.
-  Bila watchdog harus me-restart tunnel, URL quick tunnel bisa
-  berubah.
+  Watchdog tunnel-only berjalan di menu utama **dan semua submenu**
+  (upgrade/settings/logs/shell, termasuk prompt konfirmasi/pin):
+  siklus baca 15 detik mengecek router sehat + cloudflared hidup,
+  me-restart tunnel saja maks 5 percobaan beruntun, dan menampilkan
+  banner URL baru; di akhir switch/restart router yang sehat ada
+  satu percobaan pemulihan segera (berbagi budget 5 yang sama).
+  Ini menutup kasus cloudflared OOM-kill saat spike memori
+  switch/boot di RAM kecil yang dulu tidak pulih selama user diam
+  di submenu. Bila watchdog me-restart tunnel, URL quick tunnel
+  bisa berubah.
 
 Update versi **baked** (fallback di image) tetap lewat image baru:
 

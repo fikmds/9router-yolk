@@ -57,6 +57,7 @@ LOGDIR=/home/container/logs
 RLOG="$LOGDIR/9router.log"; CLOG="$LOGDIR/cloudflared.log"; ULOG="$LOGDIR/update.log"
 URLFILE=/home/container/tunnel-url.txt
 ROUTER_PID=""; CF_PID=""; CHILD_PID=""; NPM_PGID=""; TUNNEL_URL=""; STOPPING=0; PROTO_EFF="$PROTO"
+WARNED_ROUTER=0; WARNED_CF=0; CF_RETRY=0; READ_LINE=""; READ_RC=0
 TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-quick}" | tr 'A-Z' 'a-z')"
 case "$TUNNEL_MODE" in quick|named|off) ;; *) TUNNEL_MODE=off;; esac
 if [ -n "${PUBLIC_URL:-}" ]; then
@@ -1062,6 +1063,77 @@ start_tunnel(){
   return 1
 }
 
+# --- watchdog bersama main menu + semua submenu + confirm ---
+# Satu thread, satu counter CF_RETRY (maks 5 percobaan beruntun, reset
+# hanya bila tick melihat tunnel hidup): tidak ada watchdog dobel.
+# Tunnel-only, jangan restart router (spike OOM); hanya bila router
+# sehat (versi belum sehat tidak dibuka ke tunnel). Return 0 bila ada
+# event tercetak (caller gambar ulang prompt), 1 bila diam.
+watchdog_tick(){
+  if ! health; then
+    if [ "$WARNED_ROUTER" = 0 ]; then
+      WARNED_ROUTER=1; say ""; warn "$T_WATCH_ROUTER"; return 0
+    fi
+    return 1
+  fi
+  WARNED_ROUTER=0
+  [ "$TUNNEL_MODE" = off ] && return 1
+  if cf_alive; then CF_RETRY=0; WARNED_CF=0; return 1; fi
+  if [ "$CF_RETRY" -lt 5 ]; then
+    CF_RETRY=$((CF_RETRY+1)); say ""
+    warn "$T_WATCH_CF ($CF_RETRY/5)..."
+    if start_tunnel; then say "$(ok_mark) $T_WATCH_CF_OK"; banner
+    else warn "$T_WATCH_CF_FAIL ($CF_RETRY/5)."; fi
+    return 0
+  fi
+  if [ "$WARNED_CF" = 0 ]; then
+    WARNED_CF=1; say ""; warn "$T_WATCH_CF_DEAD"; warn "$T_WATCH_CF_DEAD2"
+    return 0
+  fi
+  return 1
+}
+# tunnel_recover: satu percobaan segera di akhir switch/restart router
+# yang sehat (cloudflared bisa OOM-kill saat spike; jangan tunggu tick
+# berikutnya, URL baru langsung tampil). Berbagi budget CF_RETRY maks 5
+# dengan watchdog; $1=banner bila caller tidak mencetak banner sendiri.
+tunnel_recover(){
+  [ "$TUNNEL_MODE" = off ] && return 0
+  if cf_alive; then CF_RETRY=0; WARNED_CF=0; return 0; fi
+  health || return 0
+  [ "$CF_RETRY" -lt 5 ] || return 0
+  CF_RETRY=$((CF_RETRY+1))
+  warn "$T_WATCH_CF ($CF_RETRY/5)..."
+  if start_tunnel; then
+    say "$(ok_mark) $T_WATCH_CF_OK"
+    [ "${1:-}" = banner ] && banner
+  else
+    warn "$T_WATCH_CF_FAIL ($CF_RETRY/5)."
+  fi
+}
+confirm_prompt(){ printf '%s%s [y/N]%s ' "$C_YE" "$1" "$C_R"; }
+pin_prompt(){ printf '%s ' "$T_PIN_PROMPT"; }
+# read_watchdog <prompt-cmd...>: baca satu baris, timeout 15 dtk per
+# siklus menjalankan watchdog_tick (submenu tidak lagi membekukan
+# pemulihan tunnel). Prompt hanya digambar ulang bila watchdog
+# mencetak event; siklus diam tidak spam menu/prompt. Input parsial
+# yang terpotong timeout dibuffer dan disambung (tidak hilang), lalu
+# ditampilkan lagi setelah prompt baru. Hasil di READ_LINE/READ_RC;
+# stop/SIGTERM tetap responsif (trap + baris stop diproses apa adanya).
+read_watchdog(){
+  local partial="" seg="" rc=0
+  READ_LINE=""; READ_RC=0
+  while [ "$STOPPING" = 0 ]; do
+    IFS= read -r -t 15 seg; rc=$?
+    if [ "$rc" -gt 128 ]; then
+      partial="${partial}${seg:-}"
+      if watchdog_tick; then "$@" ; printf '%s' "$partial"; fi
+      continue
+    fi
+    READ_LINE="${partial}${seg:-}"; READ_RC="$rc"; return 0
+  done
+  READ_LINE="$partial"; READ_RC=1; return 1
+}
+
 # --- start router versi tertentu + switch/rollback ---
 start_router_id(){ # $1 id; 0 jalan, 1 proses mati, 3 port sibuk, 4 verify gagal
   verify_id "$1" || return 4
@@ -1399,8 +1471,9 @@ show_settings(){
   say "${C_DIM}${T_SET_HINT5}${C_R}"
 }
 confirm(){ # default No: [y/N]
-  printf '%s%s [y/N]%s ' "$C_YE" "$1" "$C_R"
-  local ans; IFS= read -r ans || return 1
+  confirm_prompt "$1"
+  local ans; read_watchdog confirm_prompt "$1"; ans="$READ_LINE"
+  [ "$READ_RC" -ne 0 ] && return 1
   case "$(lower_trim "$ans")" in
     y|yes|ya) return 0;;
     stop) cleanup; exit 0;;
@@ -1462,6 +1535,9 @@ do_menu_switch(){ # $1 target id, $2 mode baru, $3 pin versi (bila pin)
     # Versi belum sehat / restore gagal: tunnel dimatikan.
     terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
   fi
+  # Router sehat (target/rollback) tapi tunnel OOM-kill saat switch:
+  # pulihkan sekarang agar banner menampilkan URL baru.
+  case "$rc" in 0|1) tunnel_recover;; esac
   banner
 }
 do_mode_only(){ # $1 mode baru, $2 pin versi
@@ -1502,8 +1578,7 @@ submenu_upgrade(){
     menu_line 0 back "$T_BACK"
     rail_bot
     sub_prompt upgrade
-    IFS= read -r -t 120 line; rc=$?
-    [ "$rc" -gt 128 ] && continue
+    read_watchdog sub_prompt upgrade; line="$READ_LINE"; rc="$READ_RC"
     [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
     cmd="$(lower_trim "$line")"
     case "$cmd" in
@@ -1518,8 +1593,9 @@ submenu_upgrade(){
           do_menu_switch "$(normalize_id "$LATEST_VER")" latest
         fi;;
       2|pin)
-        printf '%s ' "$T_PIN_PROMPT"
-        IFS= read -r line || continue
+        pin_prompt
+        read_watchdog pin_prompt; line="$READ_LINE"
+        [ "$READ_RC" -ne 0 ] && continue
         # Input versi TIDAK di-lowercase; validasi semver ketat.
         ver="$(trim "$line")"
         if ! valid_version "$ver"; then
@@ -1568,12 +1644,14 @@ do_restart_router(){
   attempt_id "$old" 1; rc=$?
   if [ "$rc" = 0 ]; then
     finalize_switch "$old" || true; say "$(ok_mark) $T_RESTART_OK"
+    tunnel_recover banner
   elif [ "$rc" = 3 ]; then
     warn "$T_PORT_BUSY"
   else
     rollback_chain "$old" "$old"; rc=$?
     if [ "$rc" = 0 ]; then
       warn "$T_RESTART_FAIL $(id_label "$ACTIVE_ID")"
+      tunnel_recover banner
     elif [ "$rc" = 3 ]; then
       warn "$T_PORT_BUSY"
     else
@@ -1605,8 +1683,7 @@ submenu_settings(){
     menu_line 0 back "$T_BACK"
     rail_bot
     sub_prompt settings
-    IFS= read -r -t 120 line; rc=$?
-    [ "$rc" -gt 128 ] && continue
+    read_watchdog sub_prompt settings; line="$READ_LINE"; rc="$READ_RC"
     [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
     cmd="$(lower_trim "$line")"
     case "$cmd" in
@@ -1629,8 +1706,7 @@ submenu_logs(){
     menu_line 0 back "$T_BACK"
     rail_bot
     sub_prompt logs
-    IFS= read -r -t 120 line; rc=$?
-    [ "$rc" -gt 128 ] && continue
+    read_watchdog sub_prompt logs; line="$READ_LINE"; rc="$READ_RC"
     [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
     cmd="$(lower_trim "$line")"
     case "$cmd" in
@@ -1855,36 +1931,15 @@ boot(){
 }
 
 CF_VERSION=""
-WARNED_ROUTER=0; WARNED_CF=0; CF_RETRY=0
 boot
 [ "$CLI_MODE" = menu ] && prompt
 while [ "$STOPPING" = 0 ]; do
-  IFS= read -r -t 15 line; rc=$?
-  if [ "$rc" -ne 0 ]; then
-    if [ "$rc" -gt 128 ]; then
-      if health; then WARNED_ROUTER=0
-      elif [ "$WARNED_ROUTER" = 0 ]; then
-        WARNED_ROUTER=1; say ""; warn "$T_WATCH_ROUTER"
-        [ "$CLI_MODE" = menu ] && prompt
-      fi
-      # Watchdog tunnel-only (jangan restart router: spike OOM), hanya
-      # bila router sehat (versi belum sehat tidak dibuka ke tunnel).
-      # Maks 5 percobaan beruntun; counter reset bila tunnel hidup.
-      if cf_alive; then CF_RETRY=0; WARNED_CF=0
-      elif [ "$TUNNEL_MODE" != off ] && health && [ "$CF_RETRY" -lt 5 ]; then
-        CF_RETRY=$((CF_RETRY+1)); say ""
-        warn "$T_WATCH_CF ($CF_RETRY/5)..."
-        if start_tunnel; then say "$(ok_mark) $T_WATCH_CF_OK"; banner
-        else warn "$T_WATCH_CF_FAIL ($CF_RETRY/5)."; fi
-        [ "$CLI_MODE" = menu ] && prompt
-      elif [ "$TUNNEL_MODE" != off ] && health && [ "$WARNED_CF" = 0 ]; then
-        WARNED_CF=1; say ""; warn "$T_WATCH_CF_DEAD"; warn "$T_WATCH_CF_DEAD2"
-        [ "$CLI_MODE" = menu ] && prompt
-      fi
-      continue
-    else
-      [ -z "${line:-}" ] && { sleep 15; continue; }
-    fi
+  if [ "$CLI_MODE" = menu ]; then read_watchdog prompt; else read_watchdog true; fi
+  line="$READ_LINE"; rc="$READ_RC"
+  if [ "$rc" -ne 0 ] && [ -z "${line:-}" ]; then
+    # stdin EOF (headless): watchdog tetap jalan, lalu tidur 15 dtk.
+    watchdog_tick || true
+    sleep 15; continue
   fi
   cmd="$(lower_trim "$line")"
   case "$cmd" in
@@ -1909,7 +1964,8 @@ while [ "$STOPPING" = 0 ]; do
       SHELL_PWD=/home/container
       while true; do
         sub_prompt shell
-        IFS= read -r sline || break
+        read_watchdog sub_prompt shell; sline="$READ_LINE"
+        [ "$READ_RC" -ne 0 ] && break
         scmd="$(trim "$sline")"
         case "$scmd" in
           exit|quit) break;;
