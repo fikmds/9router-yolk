@@ -17,12 +17,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NODE_ENV=production
 
 # Runtime tools only. No build toolchain in the final image.
+# util-linux: flock + setsid untuk install update runtime yang terkunci.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl tini procps tzdata \
+      bash ca-certificates curl tini procps tzdata util-linux \
  && rm -rf /var/lib/apt/lists/*
 
-# 9Router baked into the image (pinned). Update = new image, never runtime.
+# 9Router baked into the image (pinned) = fallback/rollback. Runtime
+# update (auto latest / pin / downgrade) installs atomically into the
+# volume .local/9router-versions/<version> via the CLI; a new image is
+# only needed to move the baked fallback itself.
 RUN npm install -g --no-audit --no-fund "9router@${NINEROUTER_VERSION}" \
  && npm cache clean --force \
  && test -x /usr/local/bin/9router \
@@ -35,7 +39,7 @@ RUN set -eu; \
       arm64) CF_SHA256=4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947 ;; \
       *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o /usr/local/bin/cloudflared \
+    curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 -o /usr/local/bin/cloudflared \
       "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}"; \
     echo "${CF_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c -; \
     chmod 0755 /usr/local/bin/cloudflared; \
