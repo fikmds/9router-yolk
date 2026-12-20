@@ -306,3 +306,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 ## License
 
 MIT. 9Router and cloudflared belong to their respective projects.
+
+## Related
+
+- Pterodactyl egg: [github.com/fikmds/9Router-Egg-Pterodactyl](https://github.com/fikmds/9Router-Egg-Pterodactyl) — import-ready egg JSON + setup guide.
