@@ -1,0 +1,464 @@
+#!/usr/bin/env bash
+# 9Router Yolk CLI — 9Router + Cloudflare Tunnel + CLI menu interaktif
+# Binary terpasang di image yolk (/usr/local/bin), data persisten /home/container/.9router
+# Terminal container: banner berwarna, link URL clickable (OSC8 + teks polos),
+# menu bernomor. Settings konfigurasi lewat tab Startup panel.
+set -u
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd /home/container 2>/dev/null || cd "$HOME" || exit 1
+
+export HOME=/home/container
+export DATA_DIR=/home/container/.9router
+PORT="${SERVER_PORT:-20128}"
+case "$PORT" in ''|*[!0-9]*) PORT=20128;; esac
+[ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ] && PORT=20128
+export PORT HOST=127.0.0.1 HOSTNAME=127.0.0.1 NODE_ENV=production
+export REQUIRE_API_KEY=true
+export TUNNEL_GRACE_PERIOD=5s
+
+# --- Startup settings (capture + normalisasi, default aman di script) ---
+LANG_UI="$(printf '%s' "${LANGUAGE:-id}" | tr 'A-Z' 'a-z')"; case "$LANG_UI" in id|en) ;; *) LANG_UI=id;; esac
+CLI_COLOR_V="$(printf '%s' "${CLI_COLOR:-true}" | tr 'A-Z' 'a-z')"; case "$CLI_COLOR_V" in true|false) ;; *) CLI_COLOR_V=true;; esac
+PROTO="$(printf '%s' "${TUNNEL_PROTOCOL:-http2}" | tr 'A-Z' 'a-z')"; case "$PROTO" in http2|auto|quic) ;; *) PROTO=http2;; esac
+REQ_LOGS="$(printf '%s' "${ENABLE_REQUEST_LOGS:-false}" | tr 'A-Z' 'a-z')"; case "$REQ_LOGS" in true|false) ;; *) REQ_LOGS=false;; esac
+export ENABLE_REQUEST_LOGS="$REQ_LOGS"
+HEAP_MB_V="${HEAP_MB:-0}"
+unset LANGUAGE TUNNEL_PROTOCOL CLI_COLOR HEAP_MB
+MEM="${SERVER_MEMORY:-768}"; case "$MEM" in ''|*[!0-9]*) MEM=768;; esac
+[ "$MEM" -eq 0 ] && MEM=4480
+HEAP_AUTO=$((MEM-384)); [ "$HEAP_AUTO" -lt 128 ] && HEAP_AUTO=128; [ "$HEAP_AUTO" -gt 4096 ] && HEAP_AUTO=4096
+HEAP="$HEAP_AUTO"; HEAP_SRC="auto"
+case "$HEAP_MB_V" in
+  ''|*[!0-9]*) ;;
+  *) if [ "${#HEAP_MB_V}" -le 4 ] && [ "$HEAP_MB_V" -ge 128 ]; then
+       HEAP="$HEAP_MB_V"; HEAP_SRC="manual"
+       if [ "$HEAP" -gt "$HEAP_AUTO" ]; then HEAP="$HEAP_AUTO"; HEAP_SRC="manual, dibatasi RAM"; fi
+     fi;;
+esac
+export NODE_OPTIONS="--max-old-space-size=${HEAP}"
+
+BIN9=/usr/local/bin/9router
+CF=/usr/local/bin/cloudflared
+LOGDIR=/home/container/logs; mkdir -p "$LOGDIR" "$DATA_DIR/db"
+RLOG="$LOGDIR/9router.log"; CLOG="$LOGDIR/cloudflared.log"
+URLFILE=/home/container/tunnel-url.txt
+ROUTER_PID=""; CF_PID=""; CHILD_PID=""; TUNNEL_URL=""; STOPPING=0; PROTO_EFF="$PROTO"
+TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-quick}" | tr 'A-Z' 'a-z')"
+case "$TUNNEL_MODE" in quick|named|off) ;; *) TUNNEL_MODE=off;; esac
+case "${NINEROUTER_VERSION:-0.6.3}" in latest) ;; *[!0-9.]*) NINEROUTER_VERSION=0.6.3;; esac
+if [ -n "${PUBLIC_URL:-}" ]; then case "$PUBLIC_URL" in https://*) ;; *) PUBLIC_URL="";; esac; fi
+DB_EXISTED=0; [ -f "$DATA_DIR/db/data.sqlite" ] && DB_EXISTED=1
+CLI_MODE="${CLI_MODE:-menu}"; case "$CLI_MODE" in menu|headless) ;; *) CLI_MODE=menu;; esac
+NODE_V="$(node -v 2>/dev/null || echo '?')"
+router_version(){ node -e "try{console.log(require('/usr/local/lib/node_modules/9router/package.json').version)}catch(e){console.log('?')}" 2>/dev/null; }
+
+# --- warna + bahasa ---
+if [ "${NO_COLOR+x}" = x ] || [ "$CLI_COLOR_V" = false ]; then
+  C_R=""; C_B=""; C_CY=""; C_GR=""; C_YE=""; C_RE=""; C_DIM=""; C_UL=""
+else
+  C_R=$'\033[0m'; C_B=$'\033[1m'; C_CY=$'\033[1;36m'; C_GR=$'\033[1;32m'
+  C_YE=$'\033[1;33m'; C_RE=$'\033[1;31m'; C_DIM=$'\033[2m'; C_UL=$'\033[4;36m'
+fi
+if [ "$LANG_UI" = en ]; then
+  T_BOOT="Starting up"; T_TUNNEL="Cloudflare tunnel"; T_ROUTER="Starting 9Router"; T_HEALTH="Local dashboard healthy"
+  T_DASH="Dashboard — tap the link to open:"; T_API="API endpoint — create an API key in the dashboard:"
+  T_QUICK1="URL changes on every restart. Do not share it."; T_QUICK2="Streaming (SSE) may break on quick tunnel;"
+  T_QUICK3="use TUNNEL_MODE=named for production."
+  T_MENU_HINT="Type a number/command in the input box below."
+  T_UNKNOWN="Unknown command"; T_HELP_HINT="type help for the menu"
+else
+  T_BOOT="Menyiapkan"; T_TUNNEL="Tunnel Cloudflare"; T_ROUTER="Menyalakan 9Router"; T_HEALTH="Dashboard lokal sehat"
+  T_DASH="Dashboard — pencet link untuk membuka:"; T_API="API endpoint — buat API key dulu di dashboard:"
+  T_QUICK1="URL berubah tiap restart. Jangan dibagikan."; T_QUICK2="Streaming (SSE) bisa putus di quick tunnel;"
+  T_QUICK3="untuk produksi pakai TUNNEL_MODE=named."
+  T_MENU_HINT="Ketik nomor/perintah di kolom input bawah."
+  T_UNKNOWN="Perintah tidak dikenal"; T_HELP_HINT="ketik help untuk menu"
+fi
+say(){ printf '%s\n' "$*"; }
+box_top(){ printf '%s╭─ %s%s%s\n' "$C_CY" "$C_B" "$1" "$C_R"; }
+box_line(){ printf '%s│%s %s\n' "$C_CY" "$C_R" "$1"; }
+box_bot(){ printf '%s╰─%s\n' "$C_CY" "$C_R"; }
+# Link clickable: OSC8 hyperlink, teksnya URL polos utuh di baris sendiri (kolom 0)
+link_line(){ printf '\033]8;;%s\033\\%s%s%s\033]8;;\033\\\n' "$1" "$C_UL" "$1" "$C_R"; }
+ok_mark(){ printf '%s✓%s' "$C_GR" "$C_R"; }
+dot(){ if [ "$1" = 1 ]; then printf '%s●%s' "$C_GR" "$C_R"; else printf '%s●%s' "$C_RE" "$C_R"; fi; }
+log(){ printf '%s[9router]%s %s\n' "$C_DIM" "$C_R" "$*"; }
+warn(){ printf '%s[!]%s %s\n' "$C_YE" "$C_R" "$*"; }
+prompt(){ printf '%s9router%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"; }
+
+terminate(){
+  local pid="$1" name="$2" grace="${3:-8}" i
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null
+    for i in $(seq 1 $((grace*2))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+  fi
+  wait "$pid" 2>/dev/null; log "$name berhenti (rc=$?)"
+}
+cleanup(){
+  [ "$STOPPING" = 1 ] && return 0; STOPPING=1
+  say ""; log "Shutdown..."
+  [ -n "$CHILD_PID" ] && terminate "$CHILD_PID" proses 5
+  terminate "$CF_PID" cloudflared 8
+  terminate "$ROUTER_PID" 9Router 10
+  rm -f "$URLFILE"
+  log "Selesai. Server offline."
+}
+trap 'cleanup; exit 0' TERM INT HUP
+
+# --- secrets persisten (generate sekali, tidak pernah dicetak) ---
+SECF="$DATA_DIR/.secrets.env"
+gen_secret(){ node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))" 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+load_secrets(){
+  [ -L "$SECF" ] && return 1
+  [ -f "$SECF" ] || return 1
+  JWT_SECRET=""; API_KEY_SECRET=""; MACHINE_ID_SALT=""
+  while IFS='=' read -r k v; do
+    case "$v" in *[!0-9a-f]*|'') return 1;; esac
+    [ "${#v}" -eq 64 ] || return 1
+    case "$k" in JWT_SECRET) JWT_SECRET="$v";; API_KEY_SECRET) API_KEY_SECRET="$v";; MACHINE_ID_SALT) MACHINE_ID_SALT="$v";; *) return 1;; esac
+  done < "$SECF"
+  [ -n "$JWT_SECRET" ] && [ -n "$API_KEY_SECRET" ] && [ -n "$MACHINE_ID_SALT" ]
+}
+if ! load_secrets; then
+  rm -f "$SECF"
+  { printf 'JWT_SECRET=%s\n' "$(gen_secret)"; printf 'API_KEY_SECRET=%s\n' "$(gen_secret)"; printf 'MACHINE_ID_SALT=%s\n' "$(gen_secret)"; } > "$SECF.tmp"
+  chmod 600 "$SECF.tmp" && mv "$SECF.tmp" "$SECF"
+  load_secrets || { echo "[9router] FATAL secrets invalid"; exit 1; }
+fi
+chmod 600 "$SECF" 2>/dev/null || true
+export JWT_SECRET API_KEY_SECRET MACHINE_ID_SALT
+
+# --- password gate fail-closed ---
+PW="${INITIAL_PASSWORD:-}"; PW_OK=1
+PW_LC="$(printf '%s' "$PW" | tr 'A-Z' 'a-z')"
+case "$PW_LC" in
+  ''|*password*|*changeme*|*change-me*|*admin*|*qwerty*|*letmein*|*1234*|*abcd*|1111111111111111|0000000000000000) PW_OK=0;;
+esac
+[ "${#PW}" -lt 16 ] && PW_OK=0
+if [ "$DB_EXISTED" = 1 ] && [ ! -f "$DATA_DIR/.password-seeded" ]; then
+  warn "DB lama tanpa marker password-seeded: tunnel OFF."
+  warn "Rotasi password dashboard, buat file .9router/.password-seeded, Restart."
+  PW_OK=0
+fi
+if [ "$PW_OK" != 1 ]; then
+  warn "INITIAL_PASSWORD kosong/lemah (min. 16, bukan password umum)."
+  warn "Tunnel TIDAK dijalankan. Isi di tab Startup, lalu Restart."
+  TUNNEL_MODE=off
+fi
+if [ "$TUNNEL_MODE" != off ]; then export AUTH_COOKIE_SECURE=true; else export AUTH_COOKIE_SECURE=false; fi
+[ "$REQ_LOGS" = true ] && warn "ENABLE_REQUEST_LOGS=true: isi request tersimpan di disk. Matikan lagi setelah debug."
+
+# --- versi terpin di image yolk (update = image baru) ---
+BAKED_VERSION="$(router_version)"
+if [ "${NINEROUTER_VERSION:-$BAKED_VERSION}" != "$BAKED_VERSION" ] && [ "${NINEROUTER_VERSION:-}" != latest ]; then
+  warn "NINEROUTER_VERSION=${NINEROUTER_VERSION} beda dari image (${BAKED_VERSION})."
+  warn "Versi terpin di image yolk; update lewat image/tag baru, bukan runtime."
+fi
+[ "${UPDATE_ON_START:-false}" = true ] && warn "UPDATE_ON_START diabaikan di yolk: update = pull image baru lalu Restart."
+[ -x "$BIN9" ] || { log "FATAL: 9Router tidak ada di image yolk"; sleep 10; exit 1; }
+if [ "$TUNNEL_MODE" != off ] && [ ! -x "$CF" ]; then warn "cloudflared tidak ada di image, tunnel mati"; TUNNEL_MODE=off; fi
+CF_VERSION="$("$CF" --version 2>/dev/null | head -n1)"
+
+health(){ curl -fsS -m 3 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; }
+router_alive(){ [ -n "$ROUTER_PID" ] && kill -0 "$ROUTER_PID" 2>/dev/null; }
+cf_alive(){ [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null; }
+
+start_tunnel_once(){
+  local proto="$1"
+  TUNNEL_URL=""; rm -f "$URLFILE"; : > "$CLOG"
+  if [ "$TUNNEL_MODE" = named ]; then
+    [ -n "${TUNNEL_TOKEN:-}" ] || return 2
+    env -u INITIAL_PASSWORD -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS TUNNEL_TOKEN="$TUNNEL_TOKEN" "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" run </dev/null >>"$CLOG" 2>&1 &
+    CF_PID=$!
+    local i; for i in $(seq 1 30); do
+      if grep -q "Registered tunnel connection" "$CLOG" 2>/dev/null; then
+        TUNNEL_URL="${PUBLIC_URL:-}"; [ -n "$TUNNEL_URL" ] && printf '%s\n' "$TUNNEL_URL" > "$URLFILE"
+        PROTO_EFF="$proto"; return 0
+      fi
+      cf_alive || break; sleep 1
+    done
+    cf_alive && kill -TERM "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null; CF_PID=""
+    return 1
+  fi
+  env -u INITIAL_PASSWORD -u TUNNEL_TOKEN -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" --url "http://127.0.0.1:${PORT}" </dev/null >>"$CLOG" 2>&1 &
+  CF_PID=$!
+  local i; for i in $(seq 1 35); do
+    TUNNEL_URL="$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CLOG" 2>/dev/null | head -n1)"
+    [ -n "$TUNNEL_URL" ] && { printf '%s\n' "$TUNNEL_URL" > "$URLFILE"; PROTO_EFF="$proto"; return 0; }
+    cf_alive || break; sleep 1
+  done
+  cf_alive && kill -TERM "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null; CF_PID=""
+  return 1
+}
+start_tunnel(){
+  TUNNEL_URL=""; rm -f "$URLFILE"
+  [ "$TUNNEL_MODE" = off ] && return 0
+  [ -x "$CF" ] || { warn "Tunnel: cloudflared tidak ada"; return 1; }
+  if [ "$TUNNEL_MODE" = quick ] && { [ -f "$HOME/.cloudflared/config.yml" ] || [ -f "$HOME/.cloudflared/config.yaml" ]; }; then
+    warn "~/.cloudflared/config.yml ada, quick tunnel bisa gagal. File tidak dihapus."
+  fi
+  if [ "$TUNNEL_MODE" = named ] && [ -z "${TUNNEL_TOKEN:-}" ]; then
+    warn "Tunnel named: TUNNEL_TOKEN kosong, tidak fallback quick."; return 1
+  fi
+  start_tunnel_once "$PROTO" && return 0
+  if [ "$PROTO" != http2 ]; then
+    warn "Tunnel protocol ${PROTO} gagal, coba http2..."
+    start_tunnel_once http2 && return 0
+  fi
+  warn "Tunnel GAGAL, cek menu logs > tunnel."
+  return 1
+}
+
+start_router(){
+  local base="${PUBLIC_URL:-$TUNNEL_URL}"
+  [ -z "$base" ] && base="http://127.0.0.1:${PORT}"
+  export BASE_URL="$base" NEXT_PUBLIC_BASE_URL="$base"
+  : >> "$RLOG"
+  env -u TUNNEL_TOKEN "$BIN9" --tray --skip-update --no-browser --log --port "$PORT" --host 127.0.0.1 </dev/null >>"$RLOG" 2>&1 &
+  ROUTER_PID=$!
+  local deadline=$((SECONDS+60))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    router_alive || return 1
+    health && return 0
+    sleep 1
+  done
+  return 1
+}
+
+banner(){
+  local r_ok=0 t_ok=0
+  health && r_ok=1
+  cf_alive && t_ok=1
+  box_top "9Router Eggs"
+  box_line "$(dot $r_ok) 9Router  v$(router_version)  Node ${NODE_V}"
+  box_line "$(dot $t_ok) Tunnel   ${TUNNEL_MODE} (${PROTO_EFF})  port ${PORT}"
+  box_bot
+  if [ -n "$TUNNEL_URL" ]; then
+    say "${C_B}${T_DASH}${C_R}"
+    link_line "${TUNNEL_URL}/dashboard"
+    say "${C_B}${T_API}${C_R}"
+    link_line "${TUNNEL_URL}/v1"
+    if [ "$TUNNEL_MODE" = quick ]; then
+      say "${C_YE}${T_QUICK1}${C_R}"
+      say "${C_DIM}${T_QUICK2}${C_R}"
+      say "${C_DIM}${T_QUICK3}${C_R}"
+    fi
+  elif [ "$PW_OK" != 1 ]; then
+    warn "Tunnel mati: INITIAL_PASSWORD kosong/lemah."
+    say "Isi password kuat (min. 16) di tab Startup,"
+    say "lalu Restart server."
+  elif [ "$TUNNEL_MODE" = named ] && cf_alive; then
+    say "Tunnel named terhubung."
+    say "Isi PUBLIC_URL di tab Startup agar link"
+    say "dashboard tampil di sini, lalu Restart."
+  elif [ "$TUNNEL_MODE" = off ]; then
+    say "Tunnel mati (TUNNEL_MODE=off)."
+    say "Dashboard hanya lokal di container."
+  else
+    warn "Tunnel GAGAL, dashboard belum bisa dibuka."
+    say "Ketik restart-tunnel untuk coba lagi."
+  fi
+}
+
+show_help(){
+  box_top "Menu CLI"
+  box_line "${C_GR} 1${C_R} status          status + link"
+  box_line "${C_GR} 2${C_R} url             link dashboard/API"
+  box_line "${C_GR} 3${C_R} settings        konfigurasi aktif"
+  box_line "${C_GR} 4${C_R} restart         restart 9Router"
+  box_line "${C_GR} 5${C_R} restart-tunnel  tunnel baru"
+  box_line "${C_GR} 6${C_R} logs            log 9router/tunnel"
+  box_line "${C_GR} 7${C_R} shell           shell container"
+  box_line "${C_GR} 8${C_R} clear           bersihkan layar"
+  box_line "${C_GR} 0${C_R} help            menu ini"
+  box_line "${C_RE}   stop${C_R}            matikan server"
+  box_bot
+  say "${C_DIM}${T_MENU_HINT}${C_R}"
+}
+show_status(){
+  local r_ok=0 t_ok=0
+  health && r_ok=1; cf_alive && t_ok=1
+  box_top "Status"
+  box_line "$(dot $r_ok) 9Router : v$(router_version) Node ${NODE_V}"
+  box_line "  Health  : $([ $r_ok = 1 ] && echo "${C_GR}OK${C_R}" || echo "${C_RE}TIDAK SEHAT${C_R}") 127.0.0.1:${PORT}"
+  box_line "$(dot $t_ok) Tunnel  : ${TUNNEL_MODE} (${PROTO_EFF})"
+  box_line "  Heap    : ${HEAP} MB (${HEAP_SRC})"
+  box_line "  Data    : .9router/ (persisten)"
+  box_bot
+  [ -n "$TUNNEL_URL" ] && { say "${C_B}${T_DASH}${C_R}"; link_line "${TUNNEL_URL}/dashboard"; }
+}
+mask(){ if [ -n "$1" ]; then printf '******** (terisi)'; else printf '(kosong)'; fi; }
+show_settings(){
+  box_top "Settings — tab Startup panel"
+  box_line "INITIAL_PASSWORD : $(mask "${INITIAL_PASSWORD:-}")"
+  box_line "TUNNEL_MODE      : ${TUNNEL_MODE}"
+  box_line "TUNNEL_TOKEN     : $(mask "${TUNNEL_TOKEN:-}")"
+  box_line "PUBLIC_URL       : ${PUBLIC_URL:-(kosong)}"
+  box_line "TUNNEL_PROTOCOL  : ${PROTO} (efektif ${PROTO_EFF})"
+  box_line "9ROUTER (image)  : v${BAKED_VERSION}"
+  box_line "CLOUDFLARED      : ${CF_VERSION:-?}"
+  box_line "IMAGE            : 9router-yolk (Node ${NODE_V})"
+  box_line "CLI_MODE         : ${CLI_MODE}"
+  box_line "LANGUAGE         : ${LANG_UI}"
+  box_line "CLI_COLOR        : ${CLI_COLOR_V}"
+  box_line "REQUEST_LOGS     : ${REQ_LOGS}"
+  box_line "HEAP_MB          : ${HEAP} (${HEAP_SRC})"
+  box_bot
+  say "Ubah nilai di tab ${C_B}Startup${C_R} panel, lalu"
+  say "${C_B}Restart${C_R} server agar berlaku."
+  say "${C_DIM}Provider/model/API key/password dashboard:${C_R}"
+  say "${C_DIM}di web dashboard menu Settings.${C_R}"
+  say "${C_DIM}INITIAL_PASSWORD hanya login pertama.${C_R}"
+}
+confirm(){
+  printf '%s%s (y/n) %s' "$C_YE" "$1" "$C_R"
+  IFS= read -r ans || return 1
+  case "$(printf '%s' "$ans" | tr -d '\r' | tr 'A-Z' 'a-z')" in y|yes|ya) return 0;; stop) cleanup; exit 0;; *) say "Dibatalkan."; return 1;; esac
+}
+do_restart_router(){
+  terminate "$ROUTER_PID" 9Router 10; ROUTER_PID=""
+  if start_router; then say "$(ok_mark) 9Router restart OK."; else warn "9Router restart GAGAL, cek logs."; fi
+}
+do_restart_tunnel(){
+  terminate "$CF_PID" cloudflared 8; CF_PID=""
+  start_tunnel || true
+  do_restart_router
+  banner
+  [ "$TUNNEL_MODE" = quick ] && warn "URL lama sudah tidak berlaku."
+}
+submenu_settings(){
+  show_settings
+  while [ "$STOPPING" = 0 ]; do
+    box_top "Settings"
+    box_line "${C_GR} 1${C_R} cara ubah Startup settings"
+    box_line "${C_GR} 2${C_R} cara ubah provider/API key"
+    box_line "${C_GR} 0${C_R} back   kembali"
+    box_bot
+    printf '%s9router/settings%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"
+    IFS= read -r -t 120 line; rc=$?
+    [ "$rc" -gt 128 ] && continue
+    [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
+    cmd="$(printf '%s' "$line" | tr -d '\r' | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$cmd" in
+      1) say "Panel > server ini > tab ${C_B}Startup${C_R}."
+         say "Ubah variabel, simpan, lalu Restart."
+         say "Password/token tampil di tab itu:"
+         say "jangan bagikan screenshot Startup.";;
+      2) say "Buka link dashboard (menu url), login,"
+         say "lalu Settings untuk provider, model,"
+         say "API key, dan ganti password.";;
+      0|back|q|exit|'') return 0;;
+      stop) cleanup; exit 0;;
+      *) warn "${T_UNKNOWN}: ${cmd} — ${T_HELP_HINT}";;
+    esac
+  done
+}
+submenu_logs(){
+  while [ "$STOPPING" = 0 ]; do
+    box_top "Logs"
+    box_line "${C_GR} 1${C_R} 9router   log aplikasi"
+    box_line "${C_GR} 2${C_R} tunnel    log cloudflared"
+    box_line "${C_GR} 0${C_R} back      kembali"
+    box_bot
+    printf '%s9router/logs%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"
+    IFS= read -r -t 120 line; rc=$?
+    [ "$rc" -gt 128 ] && continue
+    [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
+    cmd="$(printf '%s' "$line" | tr -d '\r' | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$cmd" in
+      1|9router) tail -n 50 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R";;
+      2|tunnel) tail -n 50 "$CLOG" 2>/dev/null; printf '%s\n' "$C_R";;
+      0|back|q|exit|'') return 0;;
+      stop) cleanup; exit 0;;
+      *) warn "${T_UNKNOWN}: ${cmd} — ${T_HELP_HINT}";;
+    esac
+  done
+}
+
+for f in "$RLOG" "$CLOG" "$LOGDIR/install.log"; do
+  [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -gt 5242880 ] && : > "$f"
+done
+box_top "9Router Eggs"
+box_line "${C_DIM}9Router v$(router_version) · Node ${NODE_V} · port ${PORT}${C_R}"
+box_bot
+say "${C_DIM}[1/3]${C_R} ${T_TUNNEL} (${TUNNEL_MODE}/${PROTO})..."
+if start_tunnel; then say "      $(ok_mark) ${T_TUNNEL} OK"; else warn "${T_TUNNEL} belum jalan"; fi
+say "${C_DIM}[2/3]${C_R} ${T_ROUTER}..."
+if start_router; then
+  say "      $(ok_mark) ${T_ROUTER} OK"
+  say "${C_DIM}[3/3]${C_R} ${T_HEALTH} $(ok_mark)"
+else
+  warn "Health belum OK, cek menu logs."
+  tail -n 20 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R"
+fi
+banner
+if health; then
+  [ "$PW_OK" = 1 ] && touch "$DATA_DIR/.password-seeded" && chmod 600 "$DATA_DIR/.password-seeded"
+  say "[9ROUTER] READY"
+else
+  say "[9ROUTER] NOT READY"
+fi
+[ "$CLI_MODE" = menu ] && show_help
+
+WARNED_ROUTER=0; WARNED_CF=0
+[ "$CLI_MODE" = menu ] && prompt
+while [ "$STOPPING" = 0 ]; do
+  IFS= read -r -t 15 line; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -gt 128 ]; then
+      if health; then WARNED_ROUTER=0
+      elif [ "$WARNED_ROUTER" = 0 ]; then
+        WARNED_ROUTER=1; say ""; warn "9Router tidak sehat. Ketik restart atau logs."
+        [ "$CLI_MODE" = menu ] && prompt
+      fi
+      if [ "$TUNNEL_MODE" != off ] && ! cf_alive && [ "$WARNED_CF" = 0 ]; then
+        WARNED_CF=1; say ""; warn "Tunnel putus, URL lama tidak berlaku. Ketik restart-tunnel."
+        [ "$CLI_MODE" = menu ] && prompt
+      fi
+      cf_alive && WARNED_CF=0
+      continue
+    else
+      [ -z "${line:-}" ] && { sleep 15; continue; }
+    fi
+  fi
+  cmd="$(printf '%s' "$line" | tr -d '\r' | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  case "$cmd" in
+    '' ) ;;
+    help|bantuan|menu|0) show_help;;
+    status|1) show_status;;
+    url|2) banner;;
+    settings|3) submenu_settings;;
+    restart|4) confirm "Restart 9Router?" && do_restart_router;;
+    restart-tunnel|5) confirm "Restart tunnel? URL akan berubah." && do_restart_tunnel;;
+    logs|6) submenu_logs;;
+    tunnel-logs) tail -n 50 "$CLOG" 2>/dev/null; printf '%s\n' "$C_R";;
+    clear|cls|8) printf '\033[2J\033[H'; banner; show_help;;
+    cli|cli-menu)
+      warn "CLI asli 9Router tidak dijalankan dari sini:"
+      say "instance kedua bisa mematikan server yang jalan."
+      say "Settings via menu ini atau dashboard web.";;
+    shell|7)
+      say "Shell container (perintah per-baris). Ketik exit untuk kembali."
+      SHELL_PWD=/home/container
+      while true; do
+        printf '%sshell%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"
+        IFS= read -r sline || break
+        scmd="$(printf '%s' "$sline" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "$scmd" in
+          exit|quit) break;;
+          stop) cleanup; exit 0;;
+          '') ;;
+          cd\ *) SHELL_PWD="$(cd "$SHELL_PWD" 2>/dev/null && cd "${scmd#cd }" 2>/dev/null && pwd || echo "$SHELL_PWD")"; say "$SHELL_PWD";;
+          *) (cd "$SHELL_PWD" 2>/dev/null; env -u INITIAL_PASSWORD -u TUNNEL_TOKEN -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS timeout 120 bash -c "$scmd") 2>&1 || true; printf '%s' "$C_R";;
+        esac
+      done
+      say "Kembali ke menu 9Router Eggs.";;
+    exit|quit) say "Ketik ${C_RE}stop${C_R} untuk mematikan server.";;
+    stop) cleanup; exit 0;;
+    *) warn "${T_UNKNOWN}: ${cmd} — ${T_HELP_HINT}";;
+  esac
+  [ "$CLI_MODE" = menu ] && [ "$STOPPING" = 0 ] && prompt
+done
