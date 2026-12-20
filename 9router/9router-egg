@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # 9Router Yolk CLI — 9Router + Cloudflare Tunnel + CLI menu interaktif
-# Binary terpasang di image yolk (/usr/local/bin), data persisten /home/container/.9router
-# Terminal container: banner berwarna, link URL clickable (OSC8 + teks polos),
-# menu bernomor. Settings konfigurasi lewat tab Startup panel.
+# Binary di image yolk (/usr/local/bin), data persisten /home/container/.9router
+# Versi baked di image = fallback. Update runtime (auto latest / pin /
+# downgrade / baked) terinstall atomik di .local/9router-versions/<versi>,
+# state persisten .local/9router-state, snapshot .local/9router-snapshot.
+# Settings konfigurasi lewat tab Startup panel + menu upgrade.
 set -u
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -10,6 +12,12 @@ cd /home/container 2>/dev/null || cd "$HOME" || exit 1
 
 export HOME=/home/container
 export DATA_DIR=/home/container/.9router
+LOCAL_DIR=/home/container/.local
+VERSIONS_DIR="$LOCAL_DIR/9router-versions"
+STATE_FILE="$LOCAL_DIR/9router-state"
+SNAP_DIR="$LOCAL_DIR/9router-snapshot"
+LOCK_FILE="$LOCAL_DIR/9router-update.lock"
+REGISTRY="https://registry.npmjs.org"
 PORT="${SERVER_PORT:-20128}"
 case "$PORT" in ''|*[!0-9]*) PORT=20128;; esac
 [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ] && PORT=20128
@@ -24,7 +32,12 @@ PROTO="$(printf '%s' "${TUNNEL_PROTOCOL:-http2}" | tr 'A-Z' 'a-z')"; case "$PROT
 REQ_LOGS="$(printf '%s' "${ENABLE_REQUEST_LOGS:-false}" | tr 'A-Z' 'a-z')"; case "$REQ_LOGS" in true|false) ;; *) REQ_LOGS=false;; esac
 export ENABLE_REQUEST_LOGS="$REQ_LOGS"
 HEAP_MB_V="${HEAP_MB:-0}"
-unset LANGUAGE TUNNEL_PROTOCOL CLI_COLOR HEAP_MB
+# Versi env TIDAK di-lowercase: validasi semver ketat apa adanya.
+ENV_VERSION="${NINEROUTER_VERSION:-latest}"
+UPDATE_ON_START_V="$(printf '%s' "${UPDATE_ON_START:-true}" | tr 'A-Z' 'a-z')"
+UPDATE_INVALID=0
+case "$UPDATE_ON_START_V" in true|false) ;; *) UPDATE_ON_START_V=false; UPDATE_INVALID=1;; esac
+unset LANGUAGE TUNNEL_PROTOCOL CLI_COLOR HEAP_MB NINEROUTER_VERSION UPDATE_ON_START
 MEM="${SERVER_MEMORY:-768}"; case "$MEM" in ''|*[!0-9]*) MEM=768;; esac
 [ "$MEM" -eq 0 ] && MEM=4480
 HEAP_AUTO=$((MEM-512)); [ "$HEAP_AUTO" -lt 128 ] && HEAP_AUTO=128; [ "$HEAP_AUTO" -gt 4096 ] && HEAP_AUTO=4096
@@ -40,73 +53,887 @@ export NODE_OPTIONS="--max-old-space-size=${HEAP}"
 
 BIN9=/usr/local/bin/9router
 CF=/usr/local/bin/cloudflared
-LOGDIR=/home/container/logs; mkdir -p "$LOGDIR" "$DATA_DIR/db"
-RLOG="$LOGDIR/9router.log"; CLOG="$LOGDIR/cloudflared.log"
+LOGDIR=/home/container/logs
+RLOG="$LOGDIR/9router.log"; CLOG="$LOGDIR/cloudflared.log"; ULOG="$LOGDIR/update.log"
 URLFILE=/home/container/tunnel-url.txt
-ROUTER_PID=""; CF_PID=""; CHILD_PID=""; TUNNEL_URL=""; STOPPING=0; PROTO_EFF="$PROTO"
+ROUTER_PID=""; CF_PID=""; CHILD_PID=""; NPM_PGID=""; TUNNEL_URL=""; STOPPING=0; PROTO_EFF="$PROTO"
 TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-quick}" | tr 'A-Z' 'a-z')"
 case "$TUNNEL_MODE" in quick|named|off) ;; *) TUNNEL_MODE=off;; esac
-case "${NINEROUTER_VERSION:-0.6.3}" in latest) ;; *[!0-9.]*) NINEROUTER_VERSION=0.6.3;; esac
-if [ -n "${PUBLIC_URL:-}" ]; then case "$PUBLIC_URL" in https://*) ;; *) PUBLIC_URL="";; esac; fi
+if [ -n "${PUBLIC_URL:-}" ]; then
+  case "$PUBLIC_URL" in https://*) ;; *) PUBLIC_URL="";; esac
+  case "$PUBLIC_URL" in *[!A-Za-z0-9.:/-]*) PUBLIC_URL="";; esac
+fi
 DB_EXISTED=0; [ -f "$DATA_DIR/db/data.sqlite" ] && DB_EXISTED=1
 CLI_MODE="${CLI_MODE:-menu}"; case "$CLI_MODE" in menu|headless) ;; *) CLI_MODE=menu;; esac
 NODE_V="$(node -v 2>/dev/null || echo '?')"
-router_version(){ node -e "try{console.log(require('/usr/local/lib/node_modules/9router/package.json').version)}catch(e){console.log('?')}" 2>/dev/null; }
+# State versi (diisi load_state; default aman baked)
+MODE=baked; PIN_VER=""; ACTIVE_ID=baked; PREV_ID=baked; LAST_RUN_ID=baked
+DENY_CSV=""; LATEST_VER=""; LATEST_CHECKED=0
+UPDATE_DISABLED=0; SNAPSHOT_OK=1; SNAP_TAKEN=0; TARGET_ID=baked; ROUTER_BIN="$BIN9"
+PENDING_FROM=""; PENDING_TO=""; PENDING_PHASE=""
+FORCE_REINSTALL=0; MANUAL_SWITCH=0; BOOT_ABORT=0
+BAKED_VERSION=""
 
-# --- warna + bahasa ---
-if [ "${NO_COLOR+x}" = x ] || [ "$CLI_COLOR_V" = false ]; then
+# --- bahasa: SEMUA string render lewat T_* (id/en total) ---
+if [ "$LANG_UI" = en ]; then
+  T_STEP_UPDATE="Checking 9Router update"; T_STEP_TUNNEL="Cloudflare tunnel"
+  T_STEP_ROUTER="Starting 9Router"; T_STEP_HEALTH="Health check"
+  T_LATEST="latest"; T_UPTODATE="up to date"; T_UPDATE_AVAIL="update"
+  T_CHECK_FAIL="update check failed, using"; T_DENIED="failed before, skipped"
+  T_AUTO_OFF="auto update off on start"; T_PREPARING="preparing"
+  T_READY_VER="ready"; T_FALLBACK="fallback to"; T_CONNECTED="connected"
+  T_TUNNEL_OFF="tunnel off"; T_TUNNEL_FAIL="tunnel failed"; T_RUNNING="running"
+  T_START_FAIL="failed to start"; T_HEALTHY="dashboard healthy"
+  T_UNHEALTHY="UNHEALTHY"; T_OK="OK"; T_ROLLBACK="rollback to"
+  T_ROLLBACK_OK="rollback healthy"; T_NOT_HEALTHY="not healthy, see logs"
+  T_DASH="Dashboard — tap the link to open:"
+  T_API="API endpoint — create an API key first:"
+  T_QUICK1="URL changes on restart. Do not share it."
+  T_QUICK2="SSE may break; use named for production."
+  T_MENU="Menu"; T_MENU_HINT="Type a number/command in the input box."
+  T_M_STATUS="status + links"; T_M_URL="dashboard/API links"
+  T_M_UPGRADE="upgrade / downgrade version"; T_M_SETTINGS="active configuration"
+  T_M_RESTART="restart 9Router"; T_M_RTUNNEL="new tunnel"
+  T_M_LOGS="9router/tunnel logs"; T_M_SHELL="container shell"
+  T_M_CLEAR="clear screen"; T_M_HELP="this menu"; T_M_STOP="stop the server"
+  T_UNKNOWN="Unknown command"; T_HELP_HINT="type help for the menu"
+  T_STATUS="Status"; T_VERSION="Version"; T_MODE="Mode"; T_CHECKED="Checked"
+  T_NOT_CHECKED="not checked yet"; T_HEAP="Heap"; T_DATA="Data"
+  T_PERSISTENT="persistent"; T_DISK="Disk"; T_FREE="free"
+  T_SETTINGS="Settings — panel Startup tab"; T_FILLED="filled"; T_EMPTY="empty"
+  T_EFFECTIVE="effective"; T_SET_HINT1="Change values in the panel Startup tab,"
+  T_SET_HINT2="then Restart the server to apply."
+  T_SET_HINT3="Provider/model/API key/password:"
+  T_SET_HINT4="in the web dashboard Settings menu."
+  T_SET_HINT5="INITIAL_PASSWORD is first login only."
+  T_CANCELLED="Cancelled."; T_CONFIRM_Q="Continue?"
+  T_RESTART_Q="Restart 9Router?"; T_RESTART_OK="9Router restart OK."
+  T_RESTART_FAIL="9Router restart FAILED, see logs."
+  T_RTUNNEL_Q="Restart tunnel? The URL will change."
+  T_OLD_URL_DEAD="The old URL no longer works."
+  T_SET_SUB1="how to change Startup settings"
+  T_SET_SUB2="how to change provider/API key"; T_BACK="back"
+  T_SET_HOW1="Panel > this server > Startup tab."
+  T_SET_HOW2="Change a variable, save, then Restart."
+  T_SET_HOW3="Password/token show in that tab:"
+  T_SET_HOW4="never share a Startup screenshot."
+  T_SET_HOW5="Open the dashboard link (url menu),"
+  T_SET_HOW6="login, then Settings for provider,"
+  T_SET_HOW7="model, API key and password change."
+  T_LOGS="Logs"; T_LOG_APP="application log"; T_LOG_TUN="cloudflared log"
+  T_LOG_UPD="update/install log"
+  T_PW_WEAK="INITIAL_PASSWORD empty/weak (min. 16, common)."
+  T_PW_TUNNEL_OFF="Tunnel NOT started. Set it in Startup,"
+  T_PW_RESTART="then Restart the server."
+  T_PW_OLD_DB="Old DB without password-seeded marker:"
+  T_PW_OLD_DB2="tunnel OFF. Rotate dashboard password,"
+  T_PW_OLD_DB3="create .9router/.password-seeded, Restart."
+  T_REQ_LOGS="ENABLE_REQUEST_LOGS=true: request bodies"
+  T_REQ_LOGS2="are stored on disk. Turn off after debug."
+  T_ENV_INVALID="NINEROUTER_VERSION invalid, using baked."
+  T_UPDATE_INVALID="UPDATE_ON_START invalid, treated as false."
+  T_SYMLINK="Symlink in update path, updates disabled."
+  T_NO_CF="cloudflared missing in image, tunnel off"
+  T_FATAL_BIN="FATAL: 9Router missing in yolk image"
+  T_CF_CONFIG="~/.cloudflared/config.yml exists, quick"
+  T_CF_CONFIG2="tunnel may fail. The file is kept."
+  T_NAMED_NO_TOKEN="Named tunnel: TUNNEL_TOKEN empty,"
+  T_NAMED_NO_TOKEN2="no quick fallback."
+  T_PROTO_FAIL="Tunnel protocol failed, trying http2..."
+  T_TUNNEL_DEAD_RETRY="Tunnel died after router start,"
+  T_TUNNEL_DEAD_RETRY2="retrying tunnel-only once..."
+  T_NAMED_CONNECTED="Named tunnel connected."
+  T_NAMED_PUBLIC1="Set PUBLIC_URL in the Startup tab so"
+  T_NAMED_PUBLIC2="dashboard links show here, then Restart."
+  T_OFF_LOCAL="Tunnel off (TUNNEL_MODE=off)."
+  T_OFF_LOCAL2="Dashboard is local to the container only."
+  T_TUNNEL_FAIL_HINT="Tunnel FAILED, dashboard unreachable."
+  T_TUNNEL_FAIL_HINT2="Type restart-tunnel to try again."
+  T_UPGRADE="Upgrade 9Router"; T_ACTIVE="Active"; T_BAKED_L="Baked"
+  T_U_LATEST="update to latest"; T_U_PIN="pick an exact version"
+  T_U_BAKED="back to image version"; T_U_CHECK="check latest now"
+  T_CHECKING="Checking latest..."; T_LATEST_IS="Latest is"
+  T_ALREADY="Already on"; T_MODE_ONLY="mode change only, no restart"
+  T_PIN_PROMPT="Version (e.g. 0.6.2):"
+  T_VER_INVALID="Invalid version. Use exact x.y.z only."
+  T_VER_NOT_FOUND="Version not found on npm registry."
+  T_VER_UNKNOWN="Registry check unclear, install may fail."
+  T_FROM_TO="from"; T_TO="to"; T_DOWNGRADE="Downgrade: data may be"
+  T_DOWNGRADE2="incompatible with the older version."
+  T_SNAPSHOT_NOTE="DB+runtime snapshot is taken first."
+  T_TUNNEL_STAYS="Tunnel stays up; URL may change if"
+  T_TUNNEL_STAYS2="the watchdog restarts the tunnel."
+  T_SWITCH_OK="Now running"; T_SWITCH_FAIL="Switch failed, rolled back."
+  T_INSTALLING="Installing"; T_INSTALL_FAIL="Install failed."
+  T_DISK_LOW="Not enough free disk, update skipped."
+  T_SNAPSHOT_FAIL="Snapshot failed, switch aborted."
+  T_HEALTH_FAIL="Health check failed for"
+  T_CLI_ASLI1="The real 9Router CLI is not run here:"
+  T_CLI_ASLI2="a second instance can kill the server."
+  T_CLI_ASLI3="Use this menu or the web dashboard."
+  T_SHELL_HINT="Container shell (one command per line)."
+  T_SHELL_HINT2="Type exit to return."
+  T_SHELL_BACK="Back to the 9Router Eggs menu."
+  T_EXIT_HINT="Type stop to stop the server."
+  T_WATCH_ROUTER="9Router unhealthy. Type restart or logs."
+  T_WATCH_CF="Tunnel down, auto-restart tunnel-only"
+  T_WATCH_CF_OK="Tunnel is back up."
+  T_WATCH_CF_FAIL="Tunnel auto-restart failed"
+  T_WATCH_CF_DEAD="Tunnel down, old URL is dead."
+  T_WATCH_CF_DEAD2="Type restart-tunnel."
+  T_SHUTDOWN="Shutdown..."; T_STOPPED="stopped"; T_DONE_OFFLINE="Done. Server offline."
+  T_PROCESS="process"; T_HEAP_CLAMP="manual, clamped to RAM"
+  T_STATE_SAVE_FAIL="State save FAILED, choice may not persist."
+  T_ENV_IGNORED1="Env NINEROUTER_VERSION differs from saved state;"
+  T_ENV_IGNORED2="saved menu choice wins. To follow env again,"
+  T_ENV_IGNORED3="delete .local/9router-state, then Restart."
+  T_PENDING="Unfinished update found, restoring snapshot..."
+  T_RESTORE_FAIL1="Snapshot restore FAILED. Candidate NOT started."
+  T_RESTORE_FAIL2="Tunnel off, snapshot kept. Fix manually, Restart."
+  T_PORT_BUSY="Port still busy, switch aborted."
+  T_PORT_BUSY_BOOT="Port busy, router NOT started, tunnel off."
+  T_VERIFY_FAIL="Version files invalid, not started:"
+  T_BUDGET1="Worst case ~12 min; router is down meanwhile."
+  T_ROUTER_STAYS="Router keeps running."
+  T_FORCE="Manual retry: force reinstall."
+else
+  T_STEP_UPDATE="Cek update 9Router"; T_STEP_TUNNEL="Tunnel Cloudflare"
+  T_STEP_ROUTER="Menyalakan 9Router"; T_STEP_HEALTH="Cek health"
+  T_LATEST="latest"; T_UPTODATE="terbaru"; T_UPDATE_AVAIL="update"
+  T_CHECK_FAIL="cek update gagal, pakai"; T_DENIED="pernah gagal, dilewati"
+  T_AUTO_OFF="auto-update mati saat start"; T_PREPARING="menyiapkan"
+  T_READY_VER="siap"; T_FALLBACK="fallback ke"; T_CONNECTED="terhubung"
+  T_TUNNEL_OFF="tunnel mati"; T_TUNNEL_FAIL="tunnel gagal"; T_RUNNING="jalan"
+  T_START_FAIL="gagal start"; T_HEALTHY="dashboard sehat"
+  T_UNHEALTHY="TIDAK SEHAT"; T_OK="OK"; T_ROLLBACK="rollback ke"
+  T_ROLLBACK_OK="rollback sehat"; T_NOT_HEALTHY="tidak sehat, cek logs"
+  T_DASH="Dashboard — pencet link untuk membuka:"
+  T_API="API endpoint — buat API key dulu di dashboard:"
+  T_QUICK1="URL berubah tiap restart, jangan dibagikan."
+  T_QUICK2="Streaming SSE bisa putus; produksi: named."
+  T_MENU="Menu CLI"; T_MENU_HINT="Ketik nomor/perintah di kolom input bawah."
+  T_M_STATUS="status + link"; T_M_URL="link dashboard/API"
+  T_M_UPGRADE="upgrade / downgrade versi"; T_M_SETTINGS="konfigurasi aktif"
+  T_M_RESTART="restart 9Router"; T_M_RTUNNEL="tunnel baru"
+  T_M_LOGS="log 9router/tunnel"; T_M_SHELL="shell container"
+  T_M_CLEAR="bersihkan layar"; T_M_HELP="menu ini"; T_M_STOP="matikan server"
+  T_UNKNOWN="Perintah tidak dikenal"; T_HELP_HINT="ketik help untuk menu"
+  T_STATUS="Status"; T_VERSION="Versi"; T_MODE="Mode"; T_CHECKED="Cek"
+  T_NOT_CHECKED="belum dicek"; T_HEAP="Heap"; T_DATA="Data"
+  T_PERSISTENT="persisten"; T_DISK="Disk"; T_FREE="bebas"
+  T_SETTINGS="Settings — tab Startup panel"; T_FILLED="terisi"; T_EMPTY="kosong"
+  T_EFFECTIVE="efektif"; T_SET_HINT1="Ubah nilai di tab Startup panel, lalu"
+  T_SET_HINT2="Restart server agar berlaku."
+  T_SET_HINT3="Provider/model/API key/password dashboard:"
+  T_SET_HINT4="di web dashboard menu Settings."
+  T_SET_HINT5="INITIAL_PASSWORD hanya login pertama."
+  T_CANCELLED="Dibatalkan."; T_CONFIRM_Q="Lanjutkan?"
+  T_RESTART_Q="Restart 9Router?"; T_RESTART_OK="9Router restart OK."
+  T_RESTART_FAIL="9Router restart GAGAL, cek logs."
+  T_RTUNNEL_Q="Restart tunnel? URL akan berubah."
+  T_OLD_URL_DEAD="URL lama sudah tidak berlaku."
+  T_SET_SUB1="cara ubah Startup settings"
+  T_SET_SUB2="cara ubah provider/API key"; T_BACK="kembali"
+  T_SET_HOW1="Panel > server ini > tab Startup."
+  T_SET_HOW2="Ubah variabel, simpan, lalu Restart."
+  T_SET_HOW3="Password/token tampil di tab itu:"
+  T_SET_HOW4="jangan bagikan screenshot Startup."
+  T_SET_HOW5="Buka link dashboard (menu url), login,"
+  T_SET_HOW6="lalu Settings untuk provider, model,"
+  T_SET_HOW7="API key, dan ganti password."
+  T_LOGS="Logs"; T_LOG_APP="log aplikasi"; T_LOG_TUN="log cloudflared"
+  T_LOG_UPD="log update/install"
+  T_PW_WEAK="INITIAL_PASSWORD kosong/lemah (min. 16)."
+  T_PW_TUNNEL_OFF="Tunnel TIDAK dijalankan. Isi di tab"
+  T_PW_RESTART="Startup, lalu Restart server."
+  T_PW_OLD_DB="DB lama tanpa marker password-seeded:"
+  T_PW_OLD_DB2="tunnel OFF. Rotasi password dashboard,"
+  T_PW_OLD_DB3="buat .9router/.password-seeded, Restart."
+  T_REQ_LOGS="ENABLE_REQUEST_LOGS=true: isi request"
+  T_REQ_LOGS2="tersimpan di disk. Matikan setelah debug."
+  T_ENV_INVALID="NINEROUTER_VERSION tidak valid, pakai baked."
+  T_UPDATE_INVALID="UPDATE_ON_START tidak valid, dianggap false."
+  T_SYMLINK="Symlink di jalur update, update dimatikan."
+  T_NO_CF="cloudflared tidak ada di image, tunnel mati"
+  T_FATAL_BIN="FATAL: 9Router tidak ada di image yolk"
+  T_CF_CONFIG="~/.cloudflared/config.yml ada, quick"
+  T_CF_CONFIG2="tunnel bisa gagal. File tidak dihapus."
+  T_NAMED_NO_TOKEN="Tunnel named: TUNNEL_TOKEN kosong,"
+  T_NAMED_NO_TOKEN2="tidak fallback quick."
+  T_PROTO_FAIL="Tunnel protocol gagal, coba http2..."
+  T_TUNNEL_DEAD_RETRY="Tunnel mati setelah 9Router start,"
+  T_TUNNEL_DEAD_RETRY2="retry tunnel-only sekali..."
+  T_NAMED_CONNECTED="Tunnel named terhubung."
+  T_NAMED_PUBLIC1="Isi PUBLIC_URL di tab Startup agar link"
+  T_NAMED_PUBLIC2="dashboard tampil di sini, lalu Restart."
+  T_OFF_LOCAL="Tunnel mati (TUNNEL_MODE=off)."
+  T_OFF_LOCAL2="Dashboard hanya lokal di container."
+  T_TUNNEL_FAIL_HINT="Tunnel GAGAL, dashboard belum bisa dibuka."
+  T_TUNNEL_FAIL_HINT2="Ketik restart-tunnel untuk coba lagi."
+  T_UPGRADE="Upgrade 9Router"; T_ACTIVE="Aktif"; T_BAKED_L="Baked"
+  T_U_LATEST="update ke latest"; T_U_PIN="pilih versi eksak"
+  T_U_BAKED="kembali ke versi image"; T_U_CHECK="cek latest sekarang"
+  T_CHECKING="Mengecek latest..."; T_LATEST_IS="Latest adalah"
+  T_ALREADY="Sudah di"; T_MODE_ONLY="ganti mode saja, tanpa restart"
+  T_PIN_PROMPT="Versi (mis. 0.6.2):"
+  T_VER_INVALID="Versi tidak valid. Pakai x.y.z eksak saja."
+  T_VER_NOT_FOUND="Versi tidak ada di registry npm."
+  T_VER_UNKNOWN="Cek registry tidak jelas, install bisa gagal."
+  T_FROM_TO="dari"; T_TO="ke"; T_DOWNGRADE="Downgrade: data bisa tidak"
+  T_DOWNGRADE2="kompatibel dengan versi lama."
+  T_SNAPSHOT_NOTE="Snapshot DB+runtime dibuat dulu."
+  T_TUNNEL_STAYS="Tunnel tetap hidup; URL bisa berubah"
+  T_TUNNEL_STAYS2="bila watchdog restart tunnel."
+  T_SWITCH_OK="Sekarang jalan"; T_SWITCH_FAIL="Ganti versi gagal, rollback."
+  T_INSTALLING="Menginstall"; T_INSTALL_FAIL="Install gagal."
+  T_DISK_LOW="Disk bebas kurang, update dilewati."
+  T_SNAPSHOT_FAIL="Snapshot gagal, ganti versi dibatalkan."
+  T_HEALTH_FAIL="Health gagal untuk"
+  T_CLI_ASLI1="CLI asli 9Router tidak dijalankan di sini:"
+  T_CLI_ASLI2="instance kedua bisa mematikan server."
+  T_CLI_ASLI3="Settings via menu ini atau dashboard web."
+  T_SHELL_HINT="Shell container (perintah per-baris)."
+  T_SHELL_HINT2="Ketik exit untuk kembali."
+  T_SHELL_BACK="Kembali ke menu 9Router Eggs."
+  T_EXIT_HINT="Ketik stop untuk mematikan server."
+  T_WATCH_ROUTER="9Router tidak sehat. Ketik restart atau logs."
+  T_WATCH_CF="Tunnel putus, auto-restart tunnel-only"
+  T_WATCH_CF_OK="Tunnel hidup lagi."
+  T_WATCH_CF_FAIL="Auto-restart tunnel gagal"
+  T_WATCH_CF_DEAD="Tunnel putus, URL lama tidak berlaku."
+  T_WATCH_CF_DEAD2="Ketik restart-tunnel."
+  T_SHUTDOWN="Shutdown..."; T_STOPPED="berhenti"; T_DONE_OFFLINE="Selesai. Server offline."
+  T_PROCESS="proses"; T_HEAP_CLAMP="manual, dibatasi RAM"
+  T_STATE_SAVE_FAIL="Simpan state GAGAL, pilihan bisa tidak persisten."
+  T_ENV_IGNORED1="Env NINEROUTER_VERSION beda dari state aktif;"
+  T_ENV_IGNORED2="pilihan menu tersimpan menang. Ikut env lagi:"
+  T_ENV_IGNORED3="hapus .local/9router-state, lalu Restart."
+  T_PENDING="Update belum selesai, restore snapshot dulu..."
+  T_RESTORE_FAIL1="Restore snapshot GAGAL. Kandidat TIDAK dijalankan."
+  T_RESTORE_FAIL2="Tunnel mati, snapshot disimpan. Perbaiki, Restart."
+  T_PORT_BUSY="Port masih sibuk, ganti versi dibatalkan."
+  T_PORT_BUSY_BOOT="Port sibuk, router TIDAK jalan, tunnel mati."
+  T_VERIFY_FAIL="File versi tidak valid, tidak dijalankan:"
+  T_BUDGET1="Terburuk ~12 menit; router mati selama proses."
+  T_ROUTER_STAYS="Router tetap jalan."
+  T_FORCE="Coba manual: install ulang paksa."
+fi
+[ "$HEAP_SRC" = "manual, dibatasi RAM" ] && HEAP_SRC="$T_HEAP_CLAMP"
+
+# --- warna semantik: judul bold polos, rail/angka cyan, ●✓ hijau,
+# [!] kuning, stop merah, metadata dim, URL underline cyan + OSC8.
+# NO_COLOR / CLI_COLOR=false = NOL byte ESC (termasuk OSC8 + clear). ---
+COLOR_ON=1
+if [ "${NO_COLOR+x}" = x ] || [ "$CLI_COLOR_V" = false ]; then COLOR_ON=0; fi
+if [ "$COLOR_ON" = 0 ]; then
   C_R=""; C_B=""; C_CY=""; C_GR=""; C_YE=""; C_RE=""; C_DIM=""; C_UL=""
 else
-  C_R=$'\033[0m'; C_B=$'\033[1m'; C_CY=$'\033[1;36m'; C_GR=$'\033[1;32m'
-  C_YE=$'\033[1;33m'; C_RE=$'\033[1;31m'; C_DIM=$'\033[2m'; C_UL=$'\033[4;36m'
-fi
-if [ "$LANG_UI" = en ]; then
-  T_BOOT="Starting up"; T_TUNNEL="Cloudflare tunnel"; T_ROUTER="Starting 9Router"; T_HEALTH="Local dashboard healthy"
-  T_DASH="Dashboard — tap the link to open:"; T_API="API endpoint — create an API key in the dashboard:"
-  T_QUICK1="URL changes on every restart. Do not share it."; T_QUICK2="Streaming (SSE) may break on quick tunnel;"
-  T_QUICK3="use TUNNEL_MODE=named for production."
-  T_MENU_HINT="Type a number/command in the input box below."
-  T_UNKNOWN="Unknown command"; T_HELP_HINT="type help for the menu"
-else
-  T_BOOT="Menyiapkan"; T_TUNNEL="Tunnel Cloudflare"; T_ROUTER="Menyalakan 9Router"; T_HEALTH="Dashboard lokal sehat"
-  T_DASH="Dashboard — pencet link untuk membuka:"; T_API="API endpoint — buat API key dulu di dashboard:"
-  T_QUICK1="URL berubah tiap restart. Jangan dibagikan."; T_QUICK2="Streaming (SSE) bisa putus di quick tunnel;"
-  T_QUICK3="untuk produksi pakai TUNNEL_MODE=named."
-  T_MENU_HINT="Ketik nomor/perintah di kolom input bawah."
-  T_UNKNOWN="Perintah tidak dikenal"; T_HELP_HINT="ketik help untuk menu"
+  C_R=$'\033[0m'; C_B=$'\033[1m'; C_CY=$'\033[36m'; C_GR=$'\033[32m'
+  C_YE=$'\033[33m'; C_RE=$'\033[31m'; C_DIM=$'\033[2m'; C_UL=$'\033[4;36m'
 fi
 say(){ printf '%s\n' "$*"; }
-box_top(){ printf '%s╭─ %s%s%s\n' "$C_CY" "$C_B" "$1" "$C_R"; }
-box_line(){ printf '%s│%s %s\n' "$C_CY" "$C_R" "$1"; }
-box_bot(){ printf '%s╰─%s\n' "$C_CY" "$C_R"; }
-# Link clickable: OSC8 hyperlink, teksnya URL polos utuh di baris sendiri (kolom 0)
-link_line(){ printf '\033]8;;%s\033\\%s%s%s\033]8;;\033\\\n' "$1" "$C_UL" "$1" "$C_R"; }
+rail_top(){ printf '%s╭─%s %s%s%s\n' "$C_CY" "$C_R" "$C_B" "$1" "$C_R"; }
+rail_line(){ printf '%s│%s %s\n' "$C_CY" "$C_R" "$1"; }
+rail_bot(){ printf '%s╰─%s\n' "$C_CY" "$C_R"; }
+# Grid label kolom tetap: label 9 char, nilai mulai kolom yang sama.
+grid_line(){ printf '%s│%s %-9s %s\n' "$C_CY" "$C_R" "$1" "$2"; }
+menu_line(){ # nomor perintah deskripsi [dim deskripsi saja]
+  if [ "${4:-0}" = 1 ]; then
+    printf '%s│%s %s%s%s  %-15s %s%s%s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$2" "$C_DIM" "$3" "$C_R"
+  else
+    printf '%s│%s %s%s%s  %-15s %s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$2" "$3"
+  fi
+}
+menu_sep(){ printf '%s│%s %s────────────────%s\n' "$C_CY" "$C_R" "$C_DIM" "$C_R"; }
+stop_line(){ printf '%s│%s    %sstop%s            %s\n' "$C_CY" "$C_R" "$C_RE" "$C_R" "$1"; }
+sanitize_token(){ printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '?' | cut -c1-"${2:-24}"; }
+unknown_cmd(){
+  warn "$T_UNKNOWN: $(sanitize_token "$1" 12)"
+  say "    $T_HELP_HINT"
+}
+# Link clickable OSC8 hanya saat warna on; teks URL polos kolom 0 selalu.
+link_line(){
+  if [ "$COLOR_ON" = 1 ]; then
+    printf '\033]8;;%s\033\\%s%s%s\033]8;;\033\\\n' "$1" "$C_UL" "$1" "$C_R"
+  else
+    printf '%s\n' "$1"
+  fi
+}
 ok_mark(){ printf '%s✓%s' "$C_GR" "$C_R"; }
+fail_mark(){ printf '%s✗%s' "$C_RE" "$C_R"; }
 dot(){ if [ "$1" = 1 ]; then printf '%s●%s' "$C_GR" "$C_R"; else printf '%s●%s' "$C_RE" "$C_R"; fi; }
 log(){ printf '%s[9router]%s %s\n' "$C_DIM" "$C_R" "$*"; }
 warn(){ printf '%s[!]%s %s\n' "$C_YE" "$C_R" "$*"; }
+step_head(){ printf '%s[%s/4]%s %s...\n' "$C_CY" "$1" "$C_R" "$2"; }
+step_ok(){ printf '      %s %s\n' "$(ok_mark)" "$*"; }
+step_warn(){ printf '      %s[!]%s %s\n' "$C_YE" "$C_R" "$*"; }
+step_fail(){ printf '      %s %s\n' "$(fail_mark)" "$*"; }
 prompt(){ printf '%s9router%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"; }
+sub_prompt(){ printf '%s9router/%s%s %s❯%s ' "$C_CY" "$1" "$C_R" "$C_GR" "$C_R"; }
+trim(){ printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+lower_trim(){ trim "$1" | tr 'A-Z' 'a-z'; }
 
+# --- validasi versi + semver compare (tanpa overflow aritmetik) ---
+# Bash murni. Case menolak newline/kontrol dulu: $ di ERE bisa match
+# sebelum newline terakhir, jadi regex saja TIDAK cukup.
+valid_version(){
+  [ "${#1}" -ge 5 ] && [ "${#1}" -le 32 ] || return 1
+  case "$1" in *[!0-9.]*) return 1;; esac
+  [[ $1 =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+}
+valid_id(){ [ "$1" = baked ] || valid_version "$1"; }
+# Target == versi baked dieksekusi sebagai baked (mode/pin dipertahankan
+# pemanggil); tidak pernah install dir versi yang sama dengan image.
+normalize_id(){
+  if [ "$1" != baked ] && [ -n "$BAKED_VERSION" ] && [ "$1" = "$BAKED_VERSION" ]; then
+    printf 'baked'
+  else
+    printf '%s' "$1"
+  fi
+}
+cmp_num(){ # angka desimal tanpa leading zero: panjang lalu leksikal
+  if [ "${#1}" -ne "${#2}" ]; then [ "${#1}" -gt "${#2}" ] && echo 1 || echo -1; return; fi
+  if [ "$1" = "$2" ]; then echo 0; elif [ "$1" \> "$2" ]; then echo 1; else echo -1; fi
+}
+semver_cmp(){ # echo -1|0|1 untuk $1 vs $2
+  local a1 a2 a3 b1 b2 b3 c
+  IFS=. read -r a1 a2 a3 <<EOF
+$1
+EOF
+  IFS=. read -r b1 b2 b3 <<EOF
+$2
+EOF
+  c="$(cmp_num "$a1" "$b1")"; [ "$c" != 0 ] && { echo "$c"; return; }
+  c="$(cmp_num "$a2" "$b2")"; [ "$c" != 0 ] && { echo "$c"; return; }
+  cmp_num "$a3" "$b3"
+}
+id_num(){ if [ "$1" = baked ]; then printf '%s' "$BAKED_VERSION"; else printf '%s' "$1"; fi; }
+id_label(){ printf 'v%s' "$(id_num "$1")"; }
+deny_contains(){ case ",$DENY_CSV," in *",$1,"*) return 0;; *) return 1;; esac; }
+deny_add(){
+  [ "$1" = baked ] && return 0
+  [ -n "$BAKED_VERSION" ] && [ "$1" = "$BAKED_VERSION" ] && return 0
+  valid_version "$1" || return 0
+  deny_contains "$1" || DENY_CSV="${DENY_CSV:+$DENY_CSV,}$1"
+}
+deny_remove(){
+  local out="" v oldIFS="$IFS"; IFS=,
+  for v in $DENY_CSV; do [ -n "$v" ] && [ "$v" != "$1" ] && out="${out:+$out,}$v"; done
+  IFS="$oldIFS"; DENY_CSV="$out"
+}
+
+# --- proses zombie-aware ---
+proc_state(){ sed -n 's/^.*) \([A-Za-z]\).*/\1/p' "/proc/$1/stat" 2>/dev/null; }
+alive_pid(){
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  local st; st="$(proc_state "$1")"
+  [ -n "$st" ] && [ "$st" != Z ]
+}
+router_alive(){ alive_pid "$ROUTER_PID"; }
+cf_alive(){ alive_pid "$CF_PID"; }
 terminate(){
   local pid="$1" name="$2" grace="${3:-8}" i
   [ -n "$pid" ] || return 0
-  if kill -0 "$pid" 2>/dev/null; then
+  if alive_pid "$pid"; then
     kill -TERM "$pid" 2>/dev/null
-    for i in $(seq 1 $((grace*2))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    for i in $(seq 1 $((grace*2))); do alive_pid "$pid" || break; sleep 0.5; done
+    alive_pid "$pid" && kill -KILL "$pid" 2>/dev/null
   fi
-  wait "$pid" 2>/dev/null; log "$name berhenti (rc=$?)"
+  wait "$pid" 2>/dev/null; log "$name $T_STOPPED (rc=$?)"
+}
+kill_group(){ # grup proses npm/postinstall (setsid): TERM lalu KILL
+  local pgid="$1" i
+  [ -n "$pgid" ] || return 0
+  kill -TERM -"$pgid" 2>/dev/null
+  for i in $(seq 1 10); do kill -0 -"$pgid" 2>/dev/null || break; sleep 0.5; done
+  kill -KILL -"$pgid" 2>/dev/null
+  wait "$pgid" 2>/dev/null
 }
 cleanup(){
   [ "$STOPPING" = 1 ] && return 0; STOPPING=1
-  say ""; log "Shutdown..."
-  [ -n "$CHILD_PID" ] && terminate "$CHILD_PID" proses 5
+  say ""; log "$T_SHUTDOWN"
+  [ -n "$NPM_PGID" ] && kill_group "$NPM_PGID"; NPM_PGID=""
+  [ -n "$CHILD_PID" ] && terminate "$CHILD_PID" "$T_PROCESS" 5
   terminate "$CF_PID" cloudflared 8
   terminate "$ROUTER_PID" 9Router 10
   rm -f "$URLFILE"
-  log "Selesai. Server offline."
+  log "$T_DONE_OFFLINE"
 }
 trap 'cleanup; exit 0' TERM INT HUP
+
+# --- anti-symlink + direktori update ---
+# Komponen jalur update tidak boleh symlink; realpath harus di bawah
+# /home/container/.local/. Symlink ditemukan = update dimatikan (baked),
+# target symlink tidak pernah dihapus/ditulis.
+path_ok(){
+  [ ! -L "$1" ] || return 1
+  local rp; rp="$(readlink -f "$1" 2>/dev/null)" || return 1
+  case "$rp" in /home/container/.local|/home/container/.local/*) return 0;; *) return 1;; esac
+}
+ensure_update_dirs(){
+  if [ -L "$LOCAL_DIR" ] || [ -L "$DATA_DIR" ] || [ -L "$DATA_DIR/db" ]; then
+    UPDATE_DISABLED=1; SNAPSHOT_OK=0; return 1
+  fi
+  mkdir -p "$LOGDIR" "$DATA_DIR/db" "$VERSIONS_DIR" 2>/dev/null || { UPDATE_DISABLED=1; return 1; }
+  if [ -L "$VERSIONS_DIR" ] || [ -L "$STATE_FILE" ] || [ -L "$SNAP_DIR" ] || [ -L "$LOCK_FILE" ]; then
+    UPDATE_DISABLED=1; return 1
+  fi
+  path_ok "$LOCAL_DIR" && path_ok "$VERSIONS_DIR" || { UPDATE_DISABLED=1; return 1; }
+  chmod 700 "$LOCAL_DIR" "$VERSIONS_DIR" 2>/dev/null || true
+  return 0
+}
+disk_free_mb(){
+  df -Pk /home/container 2>/dev/null | awk 'NR==2{printf "%d", $4/1024}'
+}
+# Prune staging sisa boot: hanya .tmp-<semver>-<pid> ketat, bukan symlink,
+# realpath di dalam VERSIONS_DIR, tanpa trailing slash.
+clean_staging(){
+  [ "$UPDATE_DISABLED" = 0 ] || return 0
+  local d base
+  for d in "$VERSIONS_DIR"/.tmp-* "$VERSIONS_DIR"/.quarantine-*; do
+    [ -e "$d" ] || continue
+    base="${d##*/}"
+    case "$base" in *[!A-Za-z0-9.-]*) continue;; esac
+    [[ $base =~ ^\.(tmp|quarantine)-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9]+$ ]] || continue
+    [ -L "$d" ] && continue
+    path_ok "$d" || continue
+    rm -rf "$d"
+  done
+}
+# Simpan maks aktif + sebelumnya; prune hanya dir semver ketat.
+prune_versions(){
+  [ "$UPDATE_DISABLED" = 0 ] || return 0
+  local d base
+  for d in "$VERSIONS_DIR"/*; do
+    [ -d "$d" ] || continue
+    base="${d##*/}"
+    valid_version "$base" || continue
+    [ "$base" = "$ACTIVE_ID" ] && continue
+    [ "$base" = "$PREV_ID" ] && continue
+    [ -L "$d" ] && continue
+    path_ok "$d" || continue
+    rm -rf "$d"
+  done
+}
+
+# --- state persisten: mode latest|pin:<v>|baked + aktif/prev/last/deny ---
+# Env hanya nilai AWAL (state belum ada). Pin/downgrade menu tidak ditimpa
+# Start berikutnya. Tulis atomik tmp+rename.
+save_state(){
+  [ "$UPDATE_DISABLED" = 0 ] || return 1
+  [ -L "$STATE_FILE" ] && return 1
+  local tmp="$STATE_FILE.tmp.$$"
+  {
+    printf 'mode=%s\n' "$MODE"
+    printf 'pin=%s\n' "$PIN_VER"
+    printf 'active=%s\n' "$ACTIVE_ID"
+    printf 'prev=%s\n' "$PREV_ID"
+    printf 'last_run=%s\n' "$LAST_RUN_ID"
+    printf 'deny=%s\n' "$DENY_CSV"
+    printf 'latest=%s\n' "$LATEST_VER"
+    printf 'checked=%s\n' "$LATEST_CHECKED"
+    printf 'pending_from=%s\n' "$PENDING_FROM"
+    printf 'pending_to=%s\n' "$PENDING_TO"
+    printf 'pending_phase=%s\n' "$PENDING_PHASE"
+  } > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$STATE_FILE"
+}
+# Gagal simpan selalu disurface; sukses hanya diklaim bila ini 0.
+save_state_warn(){
+  save_state || { warn "$T_STATE_SAVE_FAIL"; return 1; }
+}
+pending_set(){ # from to phase; marker persisten SEBELUM aksi fase itu
+  PENDING_FROM="$(normalize_id "$1")"
+  PENDING_TO="$(normalize_id "$2")"
+  PENDING_PHASE="$3"
+  save_state_warn
+}
+pending_clear(){ PENDING_FROM=""; PENDING_TO=""; PENDING_PHASE=""; }
+load_state(){
+  if [ "$UPDATE_DISABLED" = 1 ]; then MODE=baked; return 0; fi
+  if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+    local k v deny_clean="" dv oldIFS
+    while IFS='=' read -r k v; do
+      v="$(trim "$v")"
+      case "$k" in
+        mode) case "$v" in latest|pin|baked) MODE="$v";; esac;;
+        pin) valid_version "$v" && PIN_VER="$v";;
+        active) valid_id "$v" && ACTIVE_ID="$v";;
+        prev) valid_id "$v" && PREV_ID="$v";;
+        last_run) valid_id "$v" && LAST_RUN_ID="$v";;
+        deny)
+          oldIFS="$IFS"; IFS=,
+          for dv in $v; do valid_version "$dv" && deny_clean="${deny_clean:+$deny_clean,}$dv"; done
+          IFS="$oldIFS"; DENY_CSV="$deny_clean";;
+        latest) valid_version "$v" && LATEST_VER="$v";;
+        checked) case "$v" in ''|*[!0-9]*) ;; *) LATEST_CHECKED="$v";; esac;;
+        pending_from) valid_id "$v" && PENDING_FROM="$v";;
+        pending_to) valid_id "$v" && PENDING_TO="$v";;
+        pending_phase) case "$v" in snapshot|install|boot|health) PENDING_PHASE="$v";; esac;;
+      esac
+    done < "$STATE_FILE"
+    if [ "$MODE" = pin ] && ! valid_version "$PIN_VER"; then MODE=baked; PIN_VER=""; fi
+    ACTIVE_ID="$(normalize_id "$ACTIVE_ID")"
+    PREV_ID="$(normalize_id "$PREV_ID")"
+    LAST_RUN_ID="$(normalize_id "$LAST_RUN_ID")"
+    [ -n "$PENDING_FROM" ] && PENDING_FROM="$(normalize_id "$PENDING_FROM")"
+    [ -n "$PENDING_TO" ] && PENDING_TO="$(normalize_id "$PENDING_TO")"
+    if [ -z "$PENDING_TO" ] || [ -z "$PENDING_PHASE" ] || [ "$PENDING_TO" = "$PENDING_FROM" ]; then
+      # Marker tidak lengkap/sama: bukan switch yang belum selesai,
+      # kecuali force-reinstall versi sama (from==to, fase boot/health).
+      if [ -z "$PENDING_TO" ] || [ -z "$PENDING_PHASE" ]; then pending_clear; fi
+    fi
+    # Env hanya nilai awal; beda dari state aktif = state menang, beri tahu.
+    if [ "$ENV_VERSION" = latest ]; then
+      [ "$MODE" != latest ] && { warn "$T_ENV_IGNORED1"; warn "$T_ENV_IGNORED2"; warn "$T_ENV_IGNORED3"; }
+    elif valid_version "$ENV_VERSION"; then
+      if [ "$MODE" != pin ] || [ "$PIN_VER" != "$ENV_VERSION" ]; then
+        warn "$T_ENV_IGNORED1"; warn "$T_ENV_IGNORED2"; warn "$T_ENV_IGNORED3"
+      fi
+    else
+      warn "$T_ENV_IGNORED1"; warn "$T_ENV_IGNORED2"; warn "$T_ENV_IGNORED3"
+    fi
+    return 0
+  fi
+  # State belum ada: env = nilai awal. Pin eksplisit mengalahkan
+  # UPDATE_ON_START; latest = auto (bila UPDATE_ON_START true).
+  ACTIVE_ID=baked; PREV_ID=baked; LAST_RUN_ID=baked
+  if [ "$ENV_VERSION" = latest ]; then MODE=latest
+  elif valid_version "$ENV_VERSION"; then MODE=pin; PIN_VER="$ENV_VERSION"
+  else MODE=baked; warn "$T_ENV_INVALID"
+  fi
+  save_state_warn || true
+}
+
+# --- cek latest / versi ada: curl terkunci env -i, timeout pendek ---
+locked_curl(){ # argumen curl; tanpa secret, tanpa proxy/config user
+  env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/home/container LANG=C.UTF-8 \
+    curl -q --proto '=https' --tlsv1.2 -fsS -m 6 --max-filesize 65536 \
+    --noproxy '*' "$@" 2>/dev/null
+}
+check_latest(){ # 0 ok (LATEST_VER terisi+cache), 1 gagal (fallback)
+  local out v
+  out="$(locked_curl "$REGISTRY/-/package/9router/dist-tags")" || return 1
+  v="$(printf '%s' "$out" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const j=JSON.parse(d);if(typeof j.latest==="string")process.stdout.write(j.latest)}catch(e){}})' 2>/dev/null)"
+  valid_version "$v" || return 1
+  LATEST_VER="$v"; LATEST_CHECKED="$(date +%s 2>/dev/null || echo 0)"
+  save_state_warn || true
+  return 0
+}
+version_exists(){ # 0 ada, 1 tidak ada (404), 2 tidak jelas
+  local code
+  code="$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/home/container LANG=C.UTF-8 \
+    curl -q --proto '=https' --tlsv1.2 -s -m 6 --noproxy '*' \
+    -o /dev/null -w '%{http_code}' "$REGISTRY/9router/$1" 2>/dev/null)"
+  case "$code" in 200) return 0;; 404) return 1;; *) return 2;; esac
+}
+
+# --- verifikasi versi terinstall / baked ---
+pkg_version(){ # path package.json -> versi atau kosong
+  node -e 'try{process.stdout.write(String(require(process.argv[1]).version||""))}catch(e){}' "$1" 2>/dev/null
+}
+# verify_id <id>: ROUTER_BIN terisi bila package.json == target dan bin
+# resolve di dalam dir versi (baked: di dalam /usr/local).
+verify_id(){
+  local id dir pkg bin resolved
+  id="$(normalize_id "$1")"
+  if [ "$id" = baked ]; then
+    dir=/usr/local; pkg=/usr/local/lib/node_modules/9router/package.json; bin="$BIN9"
+    [ -f "$pkg" ] && [ ! -L "$pkg" ] || return 1
+    [ "$(pkg_version "$pkg")" = "$BAKED_VERSION" ] || return 1
+  else
+    valid_version "$id" || return 1
+    dir="$VERSIONS_DIR/$id"; pkg="$dir/lib/node_modules/9router/package.json"; bin="$dir/bin/9router"
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    path_ok "$dir" || return 1
+    [ -f "$pkg" ] && [ ! -L "$pkg" ] || return 1
+    [ "$(pkg_version "$pkg")" = "$id" ] || return 1
+  fi
+  [ -e "$bin" ] || return 1
+  resolved="$(readlink -f "$bin" 2>/dev/null)" || return 1
+  case "$resolved" in "$dir"/*) ;; *) return 1;; esac
+  [ -x "$resolved" ] || return 1
+  ROUTER_BIN="$resolved"
+  return 0
+}
+
+# --- snapshot DB + runtime sebelum boot versi lain (1 terakhir) ---
+# Router harus berhenti. Terikat versi asal di meta. Restore untuk rollback.
+snapshot_create(){ # $1 dari-id, $2 ke-id
+  [ "$SNAPSHOT_OK" = 1 ] && [ "$UPDATE_DISABLED" = 0 ] || return 1
+  [ -L "$SNAP_DIR" ] && return 1
+  local tmp="$SNAP_DIR.tmp.$$" f
+  [ -L "$tmp" ] && return 1
+  rm -rf "$tmp"
+  mkdir -p "$tmp/db" || return 1
+  chmod 700 "$tmp" 2>/dev/null || true
+  for f in data.sqlite data.sqlite-wal data.sqlite-shm; do
+    if [ -f "$DATA_DIR/db/$f" ] && [ ! -L "$DATA_DIR/db/$f" ]; then
+      cp -a "$DATA_DIR/db/$f" "$tmp/db/$f" || { rm -rf "$tmp"; return 1; }
+    fi
+  done
+  if [ -d "$DATA_DIR/runtime" ] && [ ! -L "$DATA_DIR/runtime" ]; then
+    cp -a "$DATA_DIR/runtime" "$tmp/runtime" || { rm -rf "$tmp"; return 1; }
+    : > "$tmp/runtime.present"
+  fi
+  printf 'from=%s\nto=%s\ntime=%s\n' "$1" "$2" "$(date +%s 2>/dev/null || echo 0)" > "$tmp/meta"
+  if [ -e "$SNAP_DIR" ]; then
+    [ -L "$SNAP_DIR" ] && { rm -rf "$tmp"; return 1; }
+    path_ok "$SNAP_DIR" || { rm -rf "$tmp"; return 1; }
+    rm -rf "$SNAP_DIR"
+  fi
+  mv "$tmp" "$SNAP_DIR" || { rm -rf "$tmp"; return 1; }
+  SNAP_TAKEN=1
+  return 0
+}
+snapshot_restore(){
+  [ "$SNAP_TAKEN" = 1 ] || return 0
+  [ -d "$SNAP_DIR" ] && [ ! -L "$SNAP_DIR" ] && [ -f "$SNAP_DIR/meta" ] || return 1
+  path_ok "$SNAP_DIR" || return 1
+  [ -L "$DATA_DIR/db" ] && return 1
+  mkdir -p "$DATA_DIR/db" || return 1
+  local f
+  for f in data.sqlite data.sqlite-wal data.sqlite-shm; do
+    if [ -e "$SNAP_DIR/db/$f" ]; then
+      [ -f "$SNAP_DIR/db/$f" ] && [ ! -L "$SNAP_DIR/db/$f" ] || return 1
+      rm -f "$DATA_DIR/db/$f" || return 1
+      [ ! -e "$DATA_DIR/db/$f" ] && [ ! -L "$DATA_DIR/db/$f" ] || return 1
+      cp -a "$SNAP_DIR/db/$f" "$DATA_DIR/db/$f" || return 1
+      [ -f "$DATA_DIR/db/$f" ] || return 1
+    else
+      rm -f "$DATA_DIR/db/$f" || return 1
+      [ ! -e "$DATA_DIR/db/$f" ] && [ ! -L "$DATA_DIR/db/$f" ] || return 1
+    fi
+  done
+  if [ -L "$DATA_DIR/runtime" ]; then
+    rm -f "$DATA_DIR/runtime" || return 1
+  elif [ -e "$DATA_DIR/runtime" ]; then
+    rm -rf "$DATA_DIR/runtime" || return 1
+  fi
+  [ ! -e "$DATA_DIR/runtime" ] && [ ! -L "$DATA_DIR/runtime" ] || return 1
+  if [ -f "$SNAP_DIR/runtime.present" ]; then
+    [ -d "$SNAP_DIR/runtime" ] && [ ! -L "$SNAP_DIR/runtime" ] || return 1
+    cp -a "$SNAP_DIR/runtime" "$DATA_DIR/runtime" || return 1
+    [ -d "$DATA_DIR/runtime" ] || return 1
+  fi
+  return 0
+}
+snapshot_meta_matches(){ # from to; snapshot ini milik pending ini?
+  [ -f "$SNAP_DIR/meta" ] && [ ! -L "$SNAP_DIR/meta" ] || return 1
+  local k v mfrom="" mto=""
+  while IFS='=' read -r k v; do
+    case "$k" in from) mfrom="$(trim "$v")";; to) mto="$(trim "$v")";; esac
+  done < "$SNAP_DIR/meta"
+  [ "$(normalize_id "$mfrom")" = "$(normalize_id "$1")" ] \
+    && [ "$(normalize_id "$mto")" = "$(normalize_id "$2")" ]
+}
+# Marker pending belum selesai (crash/kill di tengah switch): restore
+# snapshot DULU sebelum boot/switch apa pun. Fase boot/health = kandidat
+# sempat jalan -> masuk denylist. Restore gagal = jangan boot kandidat,
+# tunnel mati, NOT READY, snapshot+marker dipertahankan, warning keras.
+# 0 = lanjut, 1 = abort (BOOT_ABORT=1).
+pending_recovery(){
+  [ -n "$PENDING_TO" ] && [ -n "$PENDING_PHASE" ] || return 0
+  [ "$UPDATE_DISABLED" = 0 ] || return 0
+  local from="$PENDING_FROM" to="$PENDING_TO" phase="$PENDING_PHASE"
+  warn "$T_PENDING"
+  case "$phase" in boot|health) deny_add "$to";; esac
+  if ! snapshot_meta_matches "$from" "$to"; then
+    if [ "$phase" = snapshot ]; then
+      # Snapshot belum terganti, data belum disentuh kandidat: aman lanjut.
+      pending_clear; save_state_warn || true; return 0
+    fi
+    warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"
+    save_state_warn || true
+    BOOT_ABORT=1; return 1
+  fi
+  SNAP_TAKEN=1
+  if snapshot_restore; then
+    ACTIVE_ID="$from"; LAST_RUN_ID="$from"
+    pending_clear; SNAP_TAKEN=0
+    save_state_warn || true
+    return 0
+  fi
+  warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"
+  save_state_warn || true
+  BOOT_ABORT=1; return 1
+}
+# Preflight disk SEBELUM snapshot: bebas >= snapshot(db+runtime) +
+# 250 MB (install) / 100 MB (sync saja).
+snapshot_size_mb(){
+  local kb=0 f sz
+  for f in data.sqlite data.sqlite-wal data.sqlite-shm; do
+    if [ -f "$DATA_DIR/db/$f" ]; then
+      sz="$(du -sk "$DATA_DIR/db/$f" 2>/dev/null | awk '{print $1}')"
+      case "$sz" in ''|*[!0-9]*) ;; *) kb=$((kb+sz));; esac
+    fi
+  done
+  if [ -d "$DATA_DIR/runtime" ] && [ ! -L "$DATA_DIR/runtime" ]; then
+    sz="$(du -sk "$DATA_DIR/runtime" 2>/dev/null | awk '{print $1}')"
+    case "$sz" in ''|*[!0-9]*) ;; *) kb=$((kb+sz));; esac
+  fi
+  printf '%s' $(((kb+1023)/1024))
+}
+disk_preflight(){ # $1 install_needed 0/1
+  local extra=100 need free
+  [ "$1" = 1 ] && extra=250
+  need=$(($(snapshot_size_mb)+extra))
+  free="$(disk_free_mb)"; case "$free" in ''|*[!0-9]*) free=0;; esac
+  if [ "$free" -lt "$need" ]; then
+    warn "$T_DISK_LOW (${free}MB < ${need}MB)"
+    return 1
+  fi
+  return 0
+}
+
+# --- install atomik staging -> rename, npm terkunci penuh ---
+# env -i whitelist PATH+HOME saja: INITIAL_PASSWORD/TUNNEL_TOKEN/secret
+# tidak masuk env npm. Registry/config dikunci, cache di staging lalu
+# dihapus, fetch-retries=0, heap npm khusus, nice, timeout total via
+# watchdog grup (trap TERM membunuh grup). --ignore-scripts TIDAK dipakai:
+# postinstall 9router menginstall runtime native ke ~/.9router/runtime.
+run_locked_group(){ # $1 timeout detik, $2 logfile, sisanya perintah
+  local limit="$1" logf="$2"; shift 2
+  local deadline=$((SECONDS+limit)) rc
+  if [ -x /usr/bin/setsid ]; then
+    setsid "$@" </dev/null >>"$logf" 2>&1 &
+  else
+    "$@" </dev/null >>"$logf" 2>&1 &
+  fi
+  NPM_PGID=$!
+  while alive_pid "$NPM_PGID"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      kill_group "$NPM_PGID"; NPM_PGID=""; return 124
+    fi
+    sleep 0.5
+  done
+  wait "$NPM_PGID" 2>/dev/null; rc=$?
+  NPM_PGID=""
+  return "$rc"
+}
+install_version(){ # $1 versi, $2 force 0/1; 0 ok, 1 gagal, 3 disk kurang
+  local v="$1" force="${2:-0}" staging dest quarantine free rc ok
+  [ "$v" = "$BAKED_VERSION" ] && return 0
+  valid_version "$v" || return 1
+  [ "$UPDATE_DISABLED" = 0 ] || return 1
+  if [ "$force" = 0 ] && verify_id "$v"; then return 0; fi
+  free="$(disk_free_mb)"; case "$free" in ''|*[!0-9]*) free=0;; esac
+  [ "$free" -ge 250 ] || return 3
+  # flock update: satu install dalam satu waktu.
+  exec 9>"$LOCK_FILE" || return 1
+  if command -v flock >/dev/null 2>&1; then
+    flock -w 10 9 || { exec 9>&-; return 1; }
+  fi
+  staging="$VERSIONS_DIR/.tmp-$v-$$"; dest="$VERSIONS_DIR/$v"
+  quarantine="$VERSIONS_DIR/.quarantine-$v-$$"
+  rc=1; ok=1
+  # Staging EKSKLUSIF: sisa/tanaman (.npmrc dll) dihapus terverifikasi
+  # atau gagal; mkdir TANPA -p agar tidak pernah memakai dir tanaman.
+  if [ -L "$staging" ] || [ -L "$quarantine" ]; then
+    ok=0
+  else
+    if [ -e "$staging" ]; then
+      { path_ok "$staging" && rm -rf "$staging" && [ ! -e "$staging" ]; } || ok=0
+    fi
+    if [ -e "$quarantine" ]; then
+      { path_ok "$quarantine" && rm -rf "$quarantine" && [ ! -e "$quarantine" ]; } || ok=0
+    fi
+  fi
+  if [ "$ok" = 1 ] && mkdir "$staging" \
+     && mkdir "$staging/.npm-cache" "$staging/tmp" \
+     && ( set -C; : > "$staging/.npmrc-user" ) \
+     && ( set -C; : > "$staging/.npmrc-global" ); then
+    printf '[update] install 9router@%s\n' "$v" >> "$ULOG"
+    local nice_cmd=""
+    [ -x /usr/bin/nice ] && nice_cmd="/usr/bin/nice -n 10"
+    # shellcheck disable=SC2086
+    run_locked_group 150 "$ULOG" $nice_cmd env -i \
+      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      HOME=/home/container LANG=C.UTF-8 TMPDIR="$staging/tmp" \
+      NODE_OPTIONS=--max-old-space-size=224 \
+      /usr/local/bin/npm install -g --prefix "$staging" \
+      --registry="$REGISTRY/" --userconfig="$staging/.npmrc-user" \
+      --globalconfig="$staging/.npmrc-global" \
+      --no-audit --no-fund --cache "$staging/.npm-cache" \
+      --fetch-retries=0 --loglevel=error "9router@$v"
+    rc=$?
+    if [ "$rc" = 0 ]; then
+      # Verifikasi package.json == target + bin di dalam staging.
+      local pkg="$staging/lib/node_modules/9router/package.json" resolved
+      resolved="$(readlink -f "$staging/bin/9router" 2>/dev/null)"
+      rc=1
+      if [ -f "$pkg" ] && [ ! -L "$pkg" ] && [ "$(pkg_version "$pkg")" = "$v" ] \
+         && [ -x "$resolved" ]; then
+        case "$resolved" in "$staging"/*)
+          rm -rf "$staging/.npm-cache" "$staging/tmp" "$staging/.npmrc-user" "$staging/.npmrc-global"
+          if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ "$force" = 0 ] && verify_id "$v"; then
+            rm -rf "$staging"; rc=0
+          else
+            # Dest korup (atau force): quarantine terverifikasi dulu,
+            # baru mv staging; dest tidak pernah menimpa/menghalangi.
+            ok=1
+            if [ -L "$dest" ]; then
+              { rm -f "$dest" && [ ! -e "$dest" ]; } || ok=0
+            elif [ -e "$dest" ]; then
+              { path_ok "$dest" && mv "$dest" "$quarantine" && [ ! -e "$dest" ]; } || ok=0
+            fi
+            if [ "$ok" = 1 ] && mv "$staging" "$dest" && verify_id "$v"; then
+              rc=0
+              if [ -e "$quarantine" ]; then
+                if path_ok "$quarantine" && rm -rf "$quarantine" && [ ! -e "$quarantine" ]; then
+                  :
+                else
+                  warn "$T_INSTALL_FAIL (quarantine $v)"
+                fi
+              fi
+            else
+              rc=1
+              # mv gagal: kembalikan quarantine bila dest kosong.
+              if [ ! -e "$dest" ] && [ -e "$quarantine" ]; then
+                mv "$quarantine" "$dest" 2>/dev/null || true
+              fi
+            fi
+          fi
+          ;;
+        esac
+      fi
+    fi
+    [ -e "$staging" ] && [ ! -L "$staging" ] && rm -rf "$staging"
+  fi
+  if command -v flock >/dev/null 2>&1; then flock -u 9 2>/dev/null || true; fi
+  exec 9>&-
+  return "$rc"
+}
+
+# Switch ke versi terinstall lain: runtime ~/.9router/runtime harus ikut
+# versi target. Jalankan postinstall hook paket target (terkunci sama).
+sync_runtime(){ # $1 id (baked atau versi); hook postinstall paket target
+  local id hook resolved free base
+  id="$(normalize_id "$1")"
+  if [ "$id" = baked ]; then
+    base=/usr/local/lib/node_modules/9router
+    hook="$base/hooks/postinstall.js"
+  else
+    valid_version "$id" || return 1
+    base="$VERSIONS_DIR/$id"
+    hook="$base/lib/node_modules/9router/hooks/postinstall.js"
+  fi
+  [ -f "$hook" ] && [ ! -L "$hook" ] || return 0
+  resolved="$(readlink -f "$hook" 2>/dev/null)" || return 1
+  case "$resolved" in "$base"/*) ;; *) return 1;; esac
+  free="$(disk_free_mb)"; case "$free" in ''|*[!0-9]*) free=0;; esac
+  [ "$free" -ge 100 ] || return 3
+  printf '[update] sync runtime %s\n' "$id" >> "$ULOG"
+  run_locked_group 90 "$ULOG" env -i \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/home/container LANG=C.UTF-8 \
+    NODE_OPTIONS=--max-old-space-size=224 \
+    node "$resolved"
+}
 
 # --- secrets persisten (generate sekali, tidak pernah dicetak) ---
 SECF="$DATA_DIR/.secrets.env"
@@ -122,50 +949,74 @@ load_secrets(){
   done < "$SECF"
   [ -n "$JWT_SECRET" ] && [ -n "$API_KEY_SECRET" ] && [ -n "$MACHINE_ID_SALT" ]
 }
-if ! load_secrets; then
-  rm -f "$SECF"
-  { printf 'JWT_SECRET=%s\n' "$(gen_secret)"; printf 'API_KEY_SECRET=%s\n' "$(gen_secret)"; printf 'MACHINE_ID_SALT=%s\n' "$(gen_secret)"; } > "$SECF.tmp"
-  chmod 600 "$SECF.tmp" && mv "$SECF.tmp" "$SECF"
-  load_secrets || { echo "[9router] FATAL secrets invalid"; exit 1; }
-fi
-chmod 600 "$SECF" 2>/dev/null || true
-export JWT_SECRET API_KEY_SECRET MACHINE_ID_SALT
+init_secrets(){
+  mkdir -p "$DATA_DIR/db" "$LOGDIR"
+  if ! load_secrets; then
+    rm -f "$SECF"
+    { printf 'JWT_SECRET=%s\n' "$(gen_secret)"; printf 'API_KEY_SECRET=%s\n' "$(gen_secret)"; printf 'MACHINE_ID_SALT=%s\n' "$(gen_secret)"; } > "$SECF.tmp"
+    chmod 600 "$SECF.tmp" && mv "$SECF.tmp" "$SECF"
+    load_secrets || { echo "[9router] FATAL secrets invalid"; exit 1; }
+  fi
+  chmod 600 "$SECF" 2>/dev/null || true
+  export JWT_SECRET API_KEY_SECRET MACHINE_ID_SALT
+}
 
 # --- password gate fail-closed ---
-PW="${INITIAL_PASSWORD:-}"; PW_OK=1
-PW_LC="$(printf '%s' "$PW" | tr 'A-Z' 'a-z')"
-case "$PW_LC" in
-  ''|*password*|*changeme*|*change-me*|*admin*|*qwerty*|*letmein*|*1234*|*abcd*|1111111111111111|0000000000000000) PW_OK=0;;
-esac
-[ "${#PW}" -lt 16 ] && PW_OK=0
-if [ "$DB_EXISTED" = 1 ] && [ ! -f "$DATA_DIR/.password-seeded" ]; then
-  warn "DB lama tanpa marker password-seeded: tunnel OFF."
-  warn "Rotasi password dashboard, buat file .9router/.password-seeded, Restart."
-  PW_OK=0
-fi
-if [ "$PW_OK" != 1 ]; then
-  warn "INITIAL_PASSWORD kosong/lemah (min. 16, bukan password umum)."
-  warn "Tunnel TIDAK dijalankan. Isi di tab Startup, lalu Restart."
-  TUNNEL_MODE=off
-fi
-if [ "$TUNNEL_MODE" != off ]; then export AUTH_COOKIE_SECURE=true; else export AUTH_COOKIE_SECURE=false; fi
-[ "$REQ_LOGS" = true ] && warn "ENABLE_REQUEST_LOGS=true: isi request tersimpan di disk. Matikan lagi setelah debug."
+PW_OK=1
+password_gate(){
+  local pw="${INITIAL_PASSWORD:-}" pw_lc
+  PW_OK=1
+  pw_lc="$(printf '%s' "$pw" | tr 'A-Z' 'a-z')"
+  case "$pw_lc" in
+    ''|*password*|*changeme*|*change-me*|*admin*|*qwerty*|*letmein*|*1234*|*abcd*|1111111111111111|0000000000000000) PW_OK=0;;
+  esac
+  [ "${#pw}" -lt 16 ] && PW_OK=0
+  if [ "$DB_EXISTED" = 1 ] && [ ! -f "$DATA_DIR/.password-seeded" ]; then
+    warn "$T_PW_OLD_DB"; warn "$T_PW_OLD_DB2"; warn "$T_PW_OLD_DB3"
+    PW_OK=0
+  fi
+  if [ "$PW_OK" != 1 ]; then
+    warn "$T_PW_WEAK"; warn "$T_PW_TUNNEL_OFF"; warn "$T_PW_RESTART"
+    TUNNEL_MODE=off
+  fi
+  if [ "$TUNNEL_MODE" != off ]; then export AUTH_COOKIE_SECURE=true; else export AUTH_COOKIE_SECURE=false; fi
+  if [ "$REQ_LOGS" = true ]; then warn "$T_REQ_LOGS"; warn "$T_REQ_LOGS2"; fi
+}
 
-# --- versi terpin di image yolk (update = image baru) ---
-BAKED_VERSION="$(router_version)"
-if [ "${NINEROUTER_VERSION:-$BAKED_VERSION}" != "$BAKED_VERSION" ] && [ "${NINEROUTER_VERSION:-}" != latest ]; then
-  warn "NINEROUTER_VERSION=${NINEROUTER_VERSION} beda dari image (${BAKED_VERSION})."
-  warn "Versi terpin di image yolk; update lewat image/tag baru, bukan runtime."
-fi
-[ "${UPDATE_ON_START:-false}" = true ] && warn "UPDATE_ON_START diabaikan di yolk: update = pull image baru lalu Restart."
-[ -x "$BIN9" ] || { log "FATAL: 9Router tidak ada di image yolk"; sleep 10; exit 1; }
-if [ "$TUNNEL_MODE" != off ] && [ ! -x "$CF" ]; then warn "cloudflared tidak ada di image, tunnel mati"; TUNNEL_MODE=off; fi
-CF_VERSION="$("$CF" --version 2>/dev/null | head -n1)"
+# --- health gate: proses non-zombie + /api/health 200 +
+# dashboard 307/302/200 (login) + /v1/models merespons.
+# /v1/models tanpa key: 401 bila API key sudah dibuat (terbukti live),
+# tapi 200 pada DB segar tanpa API key (terbukti 0.6.2 lokal
+# 2026-12-20) — menerima keduanya, menolak selain itu. ---
+http_code(){ curl -q -s -m 3 --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}$1" 2>/dev/null; }
+health(){ [ "$(http_code /api/health)" = 200 ]; }
+health_gate(){ # deadline 60 dtk
+  local deadline=$((SECONDS+60)) dash
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    router_alive || return 1
+    if [ "$(http_code /api/health)" = 200 ]; then
+      dash="$(http_code /dashboard)"
+      case "$dash" in 307|302|200)
+        case "$(http_code /v1/models)" in 401|200) return 0;; esac;;
+      esac
+    fi
+    sleep 1
+  done
+  return 1
+}
+port_busy(){
+  timeout 2 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "$PORT" 2>/dev/null
+}
+wait_port_free(){ # buktikan PID lama mati + port bebas sebelum start baru
+  local i
+  for i in $(seq 1 20); do
+    port_busy || return 0
+    sleep 0.5
+  done
+  return 1
+}
 
-health(){ curl -fsS -m 3 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; }
-router_alive(){ [ -n "$ROUTER_PID" ] && kill -0 "$ROUTER_PID" 2>/dev/null; }
-cf_alive(){ [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null && [ "$(awk '{print $3}' "/proc/${CF_PID}/stat" 2>/dev/null)" != Z ]; }
-
+# --- tunnel (logika terbukti live; GOMEMLIMIT/GOGC anti-OOM dipertahankan) ---
 start_tunnel_once(){
   local proto="$1"
   TUNNEL_URL=""; rm -f "$URLFILE"; : > "$CLOG"
@@ -196,226 +1047,816 @@ start_tunnel_once(){
 start_tunnel(){
   TUNNEL_URL=""; rm -f "$URLFILE"
   [ "$TUNNEL_MODE" = off ] && return 0
-  [ -x "$CF" ] || { warn "Tunnel: cloudflared tidak ada"; return 1; }
+  [ -x "$CF" ] || { warn "$T_NO_CF"; return 1; }
   if [ "$TUNNEL_MODE" = quick ] && { [ -f "$HOME/.cloudflared/config.yml" ] || [ -f "$HOME/.cloudflared/config.yaml" ]; }; then
-    warn "~/.cloudflared/config.yml ada, quick tunnel bisa gagal. File tidak dihapus."
+    warn "$T_CF_CONFIG"; warn "$T_CF_CONFIG2"
   fi
   if [ "$TUNNEL_MODE" = named ] && [ -z "${TUNNEL_TOKEN:-}" ]; then
-    warn "Tunnel named: TUNNEL_TOKEN kosong, tidak fallback quick."; return 1
+    warn "$T_NAMED_NO_TOKEN"; warn "$T_NAMED_NO_TOKEN2"; return 1
   fi
   start_tunnel_once "$PROTO" && return 0
   if [ "$PROTO" != http2 ]; then
-    warn "Tunnel protocol ${PROTO} gagal, coba http2..."
+    warn "$T_PROTO_FAIL"
     start_tunnel_once http2 && return 0
   fi
-  warn "Tunnel GAGAL, cek menu logs > tunnel."
   return 1
 }
 
-start_router(){
+# --- start router versi tertentu + switch/rollback ---
+start_router_id(){ # $1 id; 0 jalan, 1 proses mati, 3 port sibuk, 4 verify gagal
+  verify_id "$1" || return 4
+  wait_port_free || return 3
   local base="${PUBLIC_URL:-$TUNNEL_URL}"
   [ -z "$base" ] && base="http://127.0.0.1:${PORT}"
   export BASE_URL="$base" NEXT_PUBLIC_BASE_URL="$base"
   : >> "$RLOG"
-  env -u TUNNEL_TOKEN "$BIN9" --tray --skip-update --no-browser --log --port "$PORT" --host 127.0.0.1 </dev/null >>"$RLOG" 2>&1 &
+  env -u TUNNEL_TOKEN "$ROUTER_BIN" --tray --skip-update --no-browser --log --port "$PORT" --host 127.0.0.1 </dev/null >>"$RLOG" 2>&1 &
   ROUTER_PID=$!
-  local deadline=$((SECONDS+60))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    router_alive || return 1
-    health && return 0
-    sleep 1
+  sleep 1
+  router_alive
+}
+stop_router(){ # 0 port bebas, 1 port masih sibuk setelah stop
+  terminate "$ROUTER_PID" 9Router 10; ROUTER_PID=""
+  wait_port_free
+}
+# prepare_target: preflight disk -> marker pending -> snapshot ->
+# install/sync runtime. 0 siap boot, 1 gagal (snapshot direstore,
+# marker dibersihkan), 2 restore GAGAL (jangan boot apa pun, marker+
+# snapshot dipertahankan).
+prepare_target(){ # $1 id target
+  local target rc=0 install_needed=0
+  target="$(normalize_id "$1")"
+  SNAP_TAKEN=0
+  if [ "$target" = "$LAST_RUN_ID" ] && [ "$FORCE_REINSTALL" = 0 ]; then
+    verify_id "$target"; return $?
+  fi
+  if [ "$target" != baked ] \
+     && { [ "$FORCE_REINSTALL" = 1 ] || ! verify_id "$target"; }; then
+    install_needed=1
+  fi
+  if [ "$UPDATE_DISABLED" = 1 ]; then
+    # Jalan terakhir baked: tanpa snapshot/state, tapi runtime tetap sync.
+    if [ "$target" = baked ]; then
+      verify_id baked || return 1
+      sync_runtime baked; return $?
+    fi
+    return 1
+  fi
+  disk_preflight "$install_needed" || return 1
+  if ! pending_set "$LAST_RUN_ID" "$target" snapshot; then
+    pending_clear; return 1
+  fi
+  if ! snapshot_create "$LAST_RUN_ID" "$target"; then
+    warn "$T_SNAPSHOT_FAIL"
+    pending_clear; save_state_warn || true
+    return 1
+  fi
+  if ! pending_set "$LAST_RUN_ID" "$target" install; then
+    if snapshot_restore; then pending_clear; save_state_warn || true; return 1; fi
+    warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; return 2
+  fi
+  if [ "$target" = baked ]; then
+    verify_id baked || rc=1
+    [ "$rc" = 0 ] && { sync_runtime baked; rc=$?; }
+  elif [ "$install_needed" = 1 ]; then
+    say "      $T_INSTALLING 9router v$target..."
+    install_version "$target" "$FORCE_REINSTALL"; rc=$?
+    [ "$rc" = 3 ] && warn "$T_DISK_LOW"
+    [ "$rc" != 0 ] && [ "$rc" != 3 ] && warn "$T_INSTALL_FAIL"
+  else
+    sync_runtime "$target"; rc=$?
+    [ "$rc" = 3 ] && warn "$T_DISK_LOW"
+  fi
+  if [ "$rc" = 0 ] && ! verify_id "$target"; then rc=1; fi
+  if [ "$rc" != 0 ]; then
+    if snapshot_restore; then
+      pending_clear; save_state_warn || true; return 1
+    fi
+    warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; return 2
+  fi
+  if ! pending_set "$LAST_RUN_ID" "$target" boot; then
+    if snapshot_restore; then pending_clear; save_state_warn || true; return 1; fi
+    warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; return 2
+  fi
+  return 0
+}
+finalize_switch(){ # $1 id yang sehat; marker pending dibersihkan di sini
+  local id rc
+  id="$(normalize_id "$1")"
+  if [ "$id" != "$ACTIVE_ID" ]; then PREV_ID="$ACTIVE_ID"; fi
+  ACTIVE_ID="$id"; LAST_RUN_ID="$id"
+  pending_clear; SNAP_TAKEN=0; BOOT_ABORT=0
+  save_state_warn; rc=$?
+  prune_versions
+  return "$rc"
+}
+# attempt_id: start + health gate. Kode: 0 sehat, 1 health/proses gagal
+# (masuk denylist), 3 port sibuk (TANPA denylist), 4 verify gagal
+# (TANPA denylist). Snapshot direstore caller/rollback_chain.
+attempt_id(){ # $1 id, $2 nodeny=1 untuk hidupkan lagi versi lama
+  local id rc nodeny="${2:-0}"
+  id="$(normalize_id "$1")"
+  if [ "$PENDING_TO" = "$id" ]; then
+    pending_set "$PENDING_FROM" "$id" boot || true
+  fi
+  start_router_id "$id"; rc=$?
+  if [ "$rc" = 3 ]; then warn "$T_PORT_BUSY"; return 3; fi
+  if [ "$rc" = 4 ]; then warn "$T_VERIFY_FAIL $(id_label "$id")"; return 4; fi
+  if [ "$rc" != 0 ]; then
+    warn "$T_HEALTH_FAIL $(id_label "$id")."
+    [ "$nodeny" = 1 ] || { deny_add "$id"; save_state_warn || true; }
+    stop_router || true
+    return 1
+  fi
+  if [ "$PENDING_TO" = "$id" ]; then
+    pending_set "$PENDING_FROM" "$id" health || true
+  fi
+  if health_gate; then return 0; fi
+  warn "$T_HEALTH_FAIL $(id_label "$id")."
+  [ "$nodeny" = 1 ] || { deny_add "$id"; save_state_warn || true; }
+  stop_router || true
+  return 1
+}
+# rollback_chain: aktif lama -> prev -> baked (unik, bukan target).
+# Sebelum tiap attempt: restore snapshot lalu sync_runtime kandidat
+# (termasuk baked). 0 sehat, 1 semua gagal, 2 restore gagal (berhenti,
+# jangan boot kandidat), 3 port sibuk (berhenti, tanpa denylist).
+rollback_chain(){ # $1 target gagal, $2 aktif lama
+  local failed old cand rc
+  failed="$(normalize_id "$1")"; old="$(normalize_id "$2")"
+  local seen=" $failed "
+  for cand in "$old" "$PREV_ID" baked; do
+    cand="$(normalize_id "$cand")"
+    case "$seen" in *" $cand "*) continue;; esac
+    seen="$seen$cand "
+    valid_id "$cand" || continue
+    verify_id "$cand" || continue
+    say "      $T_ROLLBACK $(id_label "$cand")..."
+    if ! snapshot_restore; then
+      warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; return 2
+    fi
+    sync_runtime "$cand"; rc=$?
+    if [ "$rc" != 0 ]; then
+      [ "$rc" = 3 ] && warn "$T_DISK_LOW"
+      warn "$T_INSTALL_FAIL (sync $(id_label "$cand"))"
+      continue
+    fi
+    attempt_id "$cand"; rc=$?
+    if [ "$rc" = 0 ]; then
+      finalize_switch "$cand" || true
+      return 0
+    fi
+    [ "$rc" = 3 ] && return 3
   done
   return 1
 }
+# switch_flow (menu): 0 target sehat, 1 batal/rollback sehat,
+# 2 semua gagal / restore gagal, 3 port sibuk (tanpa denylist).
+switch_flow(){ # $1 target id
+  local target old rc
+  target="$(normalize_id "$1")"; old="$(normalize_id "$ACTIVE_ID")"
+  if ! stop_router; then
+    # Port tidak bebas setelah stop: batal SEBELUM prepare/snapshot/
+    # marker, hidupkan lagi versi lama, tanpa denylist.
+    warn "$T_PORT_BUSY"
+    attempt_id "$old" 1; rc=$?
+    if [ "$rc" = 0 ]; then finalize_switch "$old" || true; return 1; fi
+    [ "$rc" = 3 ] && return 3
+    rollback_chain "$old" "$old"; rc=$?
+    [ "$rc" = 0 ] && return 1
+    [ "$rc" = 3 ] && return 3
+    return 2
+  fi
+  # Marker pending sisa switch sebelumnya: pulihkan dulu.
+  if [ -n "$PENDING_TO" ]; then
+    pending_recovery || return 2
+    old="$(normalize_id "$ACTIVE_ID")"
+  fi
+  if [ "$MANUAL_SWITCH" = 1 ]; then
+    deny_remove "$target"; save_state_warn || true
+  fi
+  prepare_target "$target"; rc=$?
+  if [ "$rc" = 2 ]; then return 2; fi
+  if [ "$rc" != 0 ]; then
+    # Prepare gagal (disk/snapshot/install, sudah direstore): versi lama.
+    attempt_id "$old" 1; rc=$?
+    if [ "$rc" = 0 ]; then finalize_switch "$old" || true; return 1; fi
+    [ "$rc" = 3 ] && return 3
+    rollback_chain "$target" "$old"; rc=$?
+    [ "$rc" = 0 ] && return 1
+    [ "$rc" = 3 ] && return 3
+    return 2
+  fi
+  attempt_id "$target"; rc=$?
+  if [ "$rc" = 0 ]; then
+    finalize_switch "$target" || true
+    return 0
+  fi
+  if [ "$rc" = 3 ] || [ "$rc" = 4 ]; then
+    # Port/verify: tanpa denylist. Restore, bersihkan marker, versi lama.
+    if ! snapshot_restore; then
+      warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; return 2
+    fi
+    pending_clear; save_state_warn || true
+    attempt_id "$old" 1; rc=$?
+    if [ "$rc" = 0 ]; then finalize_switch "$old" || true; return 1; fi
+    [ "$rc" = 3 ] && return 3
+    rollback_chain "$target" "$old"; rc=$?
+    [ "$rc" = 0 ] && return 1
+    [ "$rc" = 3 ] && return 3
+    return 2
+  fi
+  # Health gagal: kandidat sudah masuk denylist di attempt_id.
+  rollback_chain "$target" "$old"; rc=$?
+  [ "$rc" = 0 ] && return 1
+  [ "$rc" = 3 ] && return 3
+  return 2
+}
 
+# --- teks mode/versi untuk banner/status/upgrade ---
+mode_value(){
+  local active_num latest_cmp=""
+  active_num="$(id_num "$ACTIVE_ID")"
+  [ -n "$LATEST_VER" ] && latest_cmp="$(semver_cmp "$LATEST_VER" "$active_num")"
+  case "$MODE" in
+    latest)
+      if [ -z "$LATEST_VER" ]; then printf 'auto · %s%s%s' "$C_DIM" "$T_NOT_CHECKED" "$C_R"
+      elif [ "$latest_cmp" = 1 ]; then printf 'auto · %s[!]%s %s v%s' "$C_YE" "$C_R" "$T_UPDATE_AVAIL" "$LATEST_VER"
+      else printf 'auto · %s %s' "$(ok_mark)" "$T_UPTODATE"; fi;;
+    pin)
+      if [ -n "$LATEST_VER" ] && [ "$latest_cmp" = 1 ]; then
+        printf 'pin v%s · %s[!]%s %s v%s' "$PIN_VER" "$C_YE" "$C_R" "$T_UPDATE_AVAIL" "$LATEST_VER"
+      elif [ -n "$LATEST_VER" ]; then printf 'pin v%s · %s %s' "$PIN_VER" "$(ok_mark)" "$T_UPTODATE"
+      else printf 'pin v%s · %s—%s' "$PIN_VER" "$C_DIM" "$C_R"; fi;;
+    *)
+      if [ -n "$LATEST_VER" ] && [ "$latest_cmp" = 1 ]; then
+        printf 'baked · %s[!]%s %s v%s' "$C_YE" "$C_R" "$T_UPDATE_AVAIL" "$LATEST_VER"
+      elif [ -n "$LATEST_VER" ]; then printf 'baked · %s %s' "$(ok_mark)" "$T_UPTODATE"
+      else printf 'baked · %s—%s' "$C_DIM" "$C_R"; fi;;
+  esac
+}
+version_value(){
+  if [ -n "$LATEST_VER" ]; then
+    printf 'baked v%s · %s v%s' "$BAKED_VERSION" "$T_LATEST" "$LATEST_VER"
+  else
+    printf 'baked v%s · %s %s—%s' "$BAKED_VERSION" "$T_LATEST" "$C_DIM" "$C_R"
+  fi
+}
 banner(){
-  local r_ok=0 t_ok=0
+  local r_ok=0 t_ok=0 r_state t_state
   health && r_ok=1
   cf_alive && t_ok=1
-  box_top "9Router Eggs"
-  box_line "$(dot $r_ok) 9Router  v$(router_version)  Node ${NODE_V}"
-  box_line "$(dot $t_ok) Tunnel   ${TUNNEL_MODE} (${PROTO_EFF})  port ${PORT}"
-  box_bot
-  if [ -n "$TUNNEL_URL" ]; then
+  if [ "$r_ok" = 1 ]; then r_state="$T_OK"; else r_state="$T_UNHEALTHY"; fi
+  if [ "$TUNNEL_MODE" = off ]; then t_state="$T_TUNNEL_OFF"
+  elif [ "$t_ok" = 1 ]; then t_state="$T_CONNECTED"
+  else t_state="$T_TUNNEL_FAIL"; fi
+  rail_top "9Router Eggs"
+  grid_line "Router" "$(dot $r_ok) $(id_label "$ACTIVE_ID") · $r_state · ${C_DIM}Node ${NODE_V}${C_R}"
+  grid_line "$T_VERSION" "$(version_value)"
+  grid_line "$T_MODE" "$(mode_value)"
+  grid_line "Tunnel" "$(dot $t_ok) ${TUNNEL_MODE} · ${PROTO_EFF} · port ${PORT} · ${t_state}"
+  rail_bot
+  if [ "$BOOT_ABORT" = 1 ]; then
+    warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"
+  elif [ -n "$TUNNEL_URL" ]; then
     say "${C_B}${T_DASH}${C_R}"
     link_line "${TUNNEL_URL}/dashboard"
     say "${C_B}${T_API}${C_R}"
     link_line "${TUNNEL_URL}/v1"
     if [ "$TUNNEL_MODE" = quick ]; then
-      say "${C_YE}${T_QUICK1}${C_R}"
-      say "${C_DIM}${T_QUICK2}${C_R}"
-      say "${C_DIM}${T_QUICK3}${C_R}"
+      say "${C_YE}[!]${C_R} ${T_QUICK1}"
+      say "    ${C_DIM}${T_QUICK2}${C_R}"
     fi
   elif [ "$PW_OK" != 1 ]; then
-    warn "Tunnel mati: INITIAL_PASSWORD kosong/lemah."
-    say "Isi password kuat (min. 16) di tab Startup,"
-    say "lalu Restart server."
+    warn "$T_PW_TUNNEL_OFF"; say "$T_PW_RESTART"
   elif [ "$TUNNEL_MODE" = named ] && cf_alive; then
-    say "Tunnel named terhubung."
-    say "Isi PUBLIC_URL di tab Startup agar link"
-    say "dashboard tampil di sini, lalu Restart."
+    say "$T_NAMED_CONNECTED"; say "$T_NAMED_PUBLIC1"; say "$T_NAMED_PUBLIC2"
   elif [ "$TUNNEL_MODE" = off ]; then
-    say "Tunnel mati (TUNNEL_MODE=off)."
-    say "Dashboard hanya lokal di container."
+    say "$T_OFF_LOCAL"; say "$T_OFF_LOCAL2"
   else
-    warn "Tunnel GAGAL, dashboard belum bisa dibuka."
-    say "Ketik restart-tunnel untuk coba lagi."
+    warn "$T_TUNNEL_FAIL_HINT"; say "$T_TUNNEL_FAIL_HINT2"
   fi
 }
-
 show_help(){
-  box_top "Menu CLI"
-  box_line "${C_GR} 1${C_R} status          status + link"
-  box_line "${C_GR} 2${C_R} url             link dashboard/API"
-  box_line "${C_GR} 3${C_R} settings        konfigurasi aktif"
-  box_line "${C_GR} 4${C_R} restart         restart 9Router"
-  box_line "${C_GR} 5${C_R} restart-tunnel  tunnel baru"
-  box_line "${C_GR} 6${C_R} logs            log 9router/tunnel"
-  box_line "${C_GR} 7${C_R} shell           shell container"
-  box_line "${C_GR} 8${C_R} clear           bersihkan layar"
-  box_line "${C_GR} 0${C_R} help            menu ini"
-  box_line "${C_RE}   stop${C_R}            matikan server"
-  box_bot
+  rail_top "$T_MENU"
+  menu_line 1 status "$T_M_STATUS"
+  menu_line 2 url "$T_M_URL"
+  menu_line 3 upgrade "$T_M_UPGRADE"
+  menu_line 4 settings "$T_M_SETTINGS"
+  menu_line 5 restart "$T_M_RESTART"
+  menu_line 6 restart-tunnel "$T_M_RTUNNEL"
+  menu_line 7 logs "$T_M_LOGS"
+  menu_line 8 shell "$T_M_SHELL"
+  menu_line 9 clear "$T_M_CLEAR"
+  menu_line 0 help "$T_M_HELP"
+  stop_line "$T_M_STOP"
+  rail_bot
   say "${C_DIM}${T_MENU_HINT}${C_R}"
 }
 show_status(){
-  local r_ok=0 t_ok=0
+  local r_ok=0 t_ok=0 checked_txt free
   health && r_ok=1; cf_alive && t_ok=1
-  box_top "Status"
-  box_line "$(dot $r_ok) 9Router : v$(router_version) Node ${NODE_V}"
-  box_line "  Health  : $([ $r_ok = 1 ] && echo "${C_GR}OK${C_R}" || echo "${C_RE}TIDAK SEHAT${C_R}") 127.0.0.1:${PORT}"
-  box_line "$(dot $t_ok) Tunnel  : ${TUNNEL_MODE} (${PROTO_EFF})"
-  box_line "  Heap    : ${HEAP} MB (${HEAP_SRC})"
-  box_line "  Data    : .9router/ (persisten)"
-  box_bot
+  if [ "$LATEST_CHECKED" -gt 0 ] 2>/dev/null; then
+    checked_txt="$(date -d "@$LATEST_CHECKED" '+%Y-%m-%d %H:%M' 2>/dev/null || echo —)"
+  else checked_txt="—"; fi
+  free="$(disk_free_mb)"; case "$free" in ''|*[!0-9]*) free='?';; esac
+  rail_top "$T_STATUS"
+  grid_line "Router" "$(dot $r_ok) $(id_label "$ACTIVE_ID") · $([ $r_ok = 1 ] && echo "$T_OK" || echo "$T_UNHEALTHY")"
+  grid_line "Health" "127.0.0.1:${PORT}"
+  grid_line "$T_VERSION" "$(version_value)"
+  grid_line "$T_MODE" "$(mode_value)"
+  grid_line "$T_CHECKED" "$checked_txt"
+  grid_line "Tunnel" "$(dot $t_ok) ${TUNNEL_MODE} · ${PROTO_EFF} · port ${PORT}"
+  grid_line "$T_HEAP" "${HEAP} MB (${HEAP_SRC})"
+  grid_line "$T_DISK" "${free} MB ${T_FREE}"
+  grid_line "$T_DATA" ".9router/ (${T_PERSISTENT})"
+  rail_bot
   [ -n "$TUNNEL_URL" ] && { say "${C_B}${T_DASH}${C_R}"; link_line "${TUNNEL_URL}/dashboard"; }
 }
-mask(){ if [ -n "$1" ]; then printf '******** (terisi)'; else printf '(kosong)'; fi; }
+mask(){ if [ -n "$1" ]; then printf '******** (%s)' "$T_FILLED"; else printf '(%s)' "$T_EMPTY"; fi; }
 show_settings(){
-  box_top "Settings — tab Startup panel"
-  box_line "INITIAL_PASSWORD : $(mask "${INITIAL_PASSWORD:-}")"
-  box_line "TUNNEL_MODE      : ${TUNNEL_MODE}"
-  box_line "TUNNEL_TOKEN     : $(mask "${TUNNEL_TOKEN:-}")"
-  box_line "PUBLIC_URL       : ${PUBLIC_URL:-(kosong)}"
-  box_line "TUNNEL_PROTOCOL  : ${PROTO} (efektif ${PROTO_EFF})"
-  box_line "9ROUTER (image)  : v${BAKED_VERSION}"
-  box_line "CLOUDFLARED      : ${CF_VERSION:-?}"
-  box_line "IMAGE            : 9router-yolk (Node ${NODE_V})"
-  box_line "CLI_MODE         : ${CLI_MODE}"
-  box_line "LANGUAGE         : ${LANG_UI}"
-  box_line "CLI_COLOR        : ${CLI_COLOR_V}"
-  box_line "REQUEST_LOGS     : ${REQ_LOGS}"
-  box_line "HEAP_MB          : ${HEAP} (${HEAP_SRC})"
-  box_bot
-  say "Ubah nilai di tab ${C_B}Startup${C_R} panel, lalu"
-  say "${C_B}Restart${C_R} server agar berlaku."
-  say "${C_DIM}Provider/model/API key/password dashboard:${C_R}"
-  say "${C_DIM}di web dashboard menu Settings.${C_R}"
-  say "${C_DIM}INITIAL_PASSWORD hanya login pertama.${C_R}"
+  rail_top "$T_SETTINGS"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "INITIAL_PASSWORD" "$(mask "${INITIAL_PASSWORD:-}")"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "TUNNEL_MODE" "$TUNNEL_MODE"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "TUNNEL_TOKEN" "$(mask "${TUNNEL_TOKEN:-}")"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "PUBLIC_URL" "${PUBLIC_URL:-($T_EMPTY)}"
+  printf '%s│%s %-18s %s (%s %s)\n' "$C_CY" "$C_R" "TUNNEL_PROTOCOL" "$PROTO" "$T_EFFECTIVE" "$PROTO_EFF"
+  printf '%s│%s %-18s v%s\n' "$C_CY" "$C_R" "9ROUTER" "$(id_num "$ACTIVE_ID")"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "MODE" "$(mode_value)"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "ENV_VERSION" "$(sanitize_token "$ENV_VERSION" 24)"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "UPDATE_ON_START" "$UPDATE_ON_START_V"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "CLOUDFLARED" "${CF_VERSION:-?}"
+  printf '%s│%s %-18s 9router-yolk (Node %s)\n' "$C_CY" "$C_R" "IMAGE" "$NODE_V"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "CLI_MODE" "$CLI_MODE"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "LANGUAGE" "$LANG_UI"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "CLI_COLOR" "$CLI_COLOR_V"
+  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "REQUEST_LOGS" "$REQ_LOGS"
+  printf '%s│%s %-18s %s (%s)\n' "$C_CY" "$C_R" "HEAP_MB" "$HEAP" "$HEAP_SRC"
+  rail_bot
+  say "$T_SET_HINT1"; say "$T_SET_HINT2"
+  say "${C_DIM}${T_SET_HINT3}${C_R}"
+  say "${C_DIM}${T_SET_HINT4}${C_R}"
+  say "${C_DIM}${T_SET_HINT5}${C_R}"
 }
-confirm(){
-  printf '%s%s (y/n) %s' "$C_YE" "$1" "$C_R"
-  IFS= read -r ans || return 1
-  case "$(printf '%s' "$ans" | tr -d '\r' | tr 'A-Z' 'a-z')" in y|yes|ya) return 0;; stop) cleanup; exit 0;; *) say "Dibatalkan."; return 1;; esac
+confirm(){ # default No: [y/N]
+  printf '%s%s [y/N]%s ' "$C_YE" "$1" "$C_R"
+  local ans; IFS= read -r ans || return 1
+  case "$(lower_trim "$ans")" in
+    y|yes|ya) return 0;;
+    stop) cleanup; exit 0;;
+    *) say "$T_CANCELLED"; return 1;;
+  esac
+}
+
+# --- menu upgrade/downgrade ---
+confirm_switch(){ # $1 target id, $2 mode baru
+  local target="$1" newmode="$2"
+  say "  $(id_label "$ACTIVE_ID") -> $(id_label "$target") · $T_MODE $newmode"
+  if [ "$(semver_cmp "$(id_num "$target")" "$(id_num "$ACTIVE_ID")")" = -1 ]; then
+    warn "$T_DOWNGRADE"; say "    $T_DOWNGRADE2"
+  fi
+  say "  $T_SNAPSHOT_NOTE"
+  [ "$FORCE_REINSTALL" = 1 ] && say "  $T_FORCE"
+  say "  $T_BUDGET1"
+  say "  $T_TUNNEL_STAYS"; say "  $T_TUNNEL_STAYS2"
+  confirm "$T_CONFIRM_Q"
+}
+set_mode(){ # $1 mode, $2 pin versi (bila pin); 0 hanya bila tersimpan
+  MODE="$1"
+  if [ "$MODE" = pin ]; then PIN_VER="$2"; else PIN_VER=""; fi
+  save_state_warn
+}
+do_menu_switch(){ # $1 target id, $2 mode baru, $3 pin versi (bila pin)
+  local target newmode pinver rc
+  target="$(normalize_id "$1")"; newmode="$2"; pinver="${3:-$1}"
+  if [ "$UPDATE_DISABLED" = 1 ]; then
+    warn "$T_SYMLINK"; say "$T_ROUTER_STAYS"; return 0
+  fi
+  FORCE_REINSTALL=0
+  # Manual retry versi denylist = install ulang paksa.
+  if [ "$target" != baked ] && deny_contains "$target"; then
+    FORCE_REINSTALL=1
+  fi
+  # Retry manual target pending fase boot/health juga install paksa.
+  if [ "$target" != baked ] && [ "$PENDING_TO" = "$target" ]; then
+    case "$PENDING_PHASE" in boot|health) FORCE_REINSTALL=1;; esac
+  fi
+  if ! confirm_switch "$target" "$newmode"; then
+    FORCE_REINSTALL=0; return 0
+  fi
+  MANUAL_SWITCH=1
+  switch_flow "$target"; rc=$?
+  MANUAL_SWITCH=0; FORCE_REINSTALL=0
+  if [ "$rc" = 0 ]; then
+    if set_mode "$newmode" "$pinver"; then
+      say "$(ok_mark) $T_SWITCH_OK $(id_label "$ACTIVE_ID") · $T_MODE $newmode"
+    else
+      say "$T_SWITCH_OK $(id_label "$ACTIVE_ID")"
+    fi
+  elif [ "$rc" = 1 ]; then
+    warn "$T_SWITCH_FAIL $(id_label "$ACTIVE_ID")"
+  elif [ "$rc" = 3 ]; then
+    warn "$T_PORT_BUSY"
+  else
+    warn "$T_NOT_HEALTHY"
+    # Versi belum sehat / restore gagal: tunnel dimatikan.
+    terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+  fi
+  banner
+}
+do_mode_only(){ # $1 mode baru, $2 pin versi
+  if [ "$UPDATE_DISABLED" = 1 ]; then
+    warn "$T_SYMLINK"; say "$T_ROUTER_STAYS"; return 0
+  fi
+  say "  $(id_label "$ACTIVE_ID") · $T_MODE $1 · $T_MODE_ONLY"
+  confirm "$T_CONFIRM_Q" || return 0
+  if set_mode "$1" "${2:-}"; then
+    say "$(ok_mark) $T_MODE $1 · $(id_label "$ACTIVE_ID")"
+  fi
+}
+
+submenu_upgrade(){
+  if [ "$UPDATE_DISABLED" = 1 ]; then
+    warn "$T_SYMLINK"; say "$T_ROUTER_STAYS"; return 0
+  fi
+  local line cmd ver rc dim_latest=0 dim_baked=0
+  while [ "$STOPPING" = 0 ]; do
+    dim_latest=0; dim_baked=0
+    if [ "$MODE" = latest ] && [ -n "$LATEST_VER" ] \
+       && [ "$(semver_cmp "$LATEST_VER" "$(id_num "$ACTIVE_ID")")" != 1 ]; then
+      dim_latest=1
+    fi
+    [ "$ACTIVE_ID" = baked ] && [ "$MODE" = baked ] && dim_baked=1
+    rail_top "$T_UPGRADE"
+    grid_line "$T_ACTIVE" "$(id_label "$ACTIVE_ID")"
+    grid_line "$T_BAKED_L" "v$BAKED_VERSION"
+    if [ -n "$LATEST_VER" ]; then grid_line "Latest" "v$LATEST_VER"
+    else grid_line "Latest" "${C_DIM}—${C_R}"; fi
+    grid_line "$T_MODE" "$(mode_value)"
+    menu_sep
+    menu_line 1 latest "$T_U_LATEST" "$dim_latest"
+    menu_line 2 pin "$T_U_PIN"
+    menu_line 3 baked "$T_U_BAKED" "$dim_baked"
+    menu_line 4 check "$T_U_CHECK"
+    menu_sep
+    menu_line 0 back "$T_BACK"
+    rail_bot
+    sub_prompt upgrade
+    IFS= read -r -t 120 line; rc=$?
+    [ "$rc" -gt 128 ] && continue
+    [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
+    cmd="$(lower_trim "$line")"
+    case "$cmd" in
+      1|latest)
+        say "$T_CHECKING"
+        if ! check_latest; then
+          warn "$T_CHECK_FAIL $(id_label "$ACTIVE_ID")."
+        elif [ "$LATEST_VER" = "$(id_num "$ACTIVE_ID")" ]; then
+          if [ "$MODE" = latest ]; then say "$(ok_mark) $T_ALREADY v$LATEST_VER · $T_UPTODATE"
+          else do_mode_only latest; fi
+        else
+          do_menu_switch "$(normalize_id "$LATEST_VER")" latest
+        fi;;
+      2|pin)
+        printf '%s ' "$T_PIN_PROMPT"
+        IFS= read -r line || continue
+        # Input versi TIDAK di-lowercase; validasi semver ketat.
+        ver="$(trim "$line")"
+        if ! valid_version "$ver"; then
+          warn "$T_VER_INVALID"
+        elif [ "$ver" = "$(id_num "$ACTIVE_ID")" ]; then
+          # Termasuk pin == baked saat aktif baked: mode saja, tanpa install.
+          if [ "$MODE" = pin ] && [ "$PIN_VER" = "$ver" ]; then
+            say "$(ok_mark) $T_ALREADY v$ver"
+          else do_mode_only pin "$ver"; fi
+        elif [ "$ver" = "$BAKED_VERSION" ]; then
+          # Pin == baked: eksekusi baked, mode pin + pin dipertahankan.
+          do_menu_switch baked pin "$ver"
+        else
+          version_exists "$ver"; rc=$?
+          if [ "$rc" = 1 ]; then warn "$T_VER_NOT_FOUND"
+          else
+            [ "$rc" = 2 ] && warn "$T_VER_UNKNOWN"
+            do_menu_switch "$ver" pin "$ver"
+          fi
+        fi;;
+      3|baked)
+        if [ "$ACTIVE_ID" = baked ]; then
+          if [ "$MODE" = baked ]; then say "$(ok_mark) $T_ALREADY v$BAKED_VERSION (baked)"
+          else do_mode_only baked; fi
+        else
+          do_menu_switch baked baked
+        fi;;
+      4|check)
+        say "$T_CHECKING"
+        if check_latest; then
+          say "$(ok_mark) $T_LATEST_IS v$LATEST_VER · $(mode_value)"
+        else
+          warn "$T_CHECK_FAIL $(id_label "$ACTIVE_ID")."
+        fi;;
+      0|back|q|exit|'') return 0;;
+      stop) cleanup; exit 0;;
+      *) unknown_cmd "$cmd";;
+    esac
+  done
 }
 do_restart_router(){
-  terminate "$ROUTER_PID" 9Router 10; ROUTER_PID=""
-  if start_router; then say "$(ok_mark) 9Router restart OK."; else warn "9Router restart GAGAL, cek logs."; fi
+  local old rc
+  old="$(normalize_id "$ACTIVE_ID")"
+  SNAP_TAKEN=0
+  stop_router || true
+  attempt_id "$old" 1; rc=$?
+  if [ "$rc" = 0 ]; then
+    finalize_switch "$old" || true; say "$(ok_mark) $T_RESTART_OK"
+  elif [ "$rc" = 3 ]; then
+    warn "$T_PORT_BUSY"
+  else
+    rollback_chain "$old" "$old"; rc=$?
+    if [ "$rc" = 0 ]; then
+      warn "$T_RESTART_FAIL $(id_label "$ACTIVE_ID")"
+    elif [ "$rc" = 3 ]; then
+      warn "$T_PORT_BUSY"
+    else
+      warn "$T_RESTART_FAIL"
+      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+    fi
+  fi
 }
+
 do_restart_tunnel(){
   # Tunnel-only: JANGAN restart router sehat. Restart router = spike memori
   # startup yang terbukti OOM-kill cloudflared (rc137) di RAM kecil.
-  # Risiko: BASE_URL/NEXT_PUBLIC_BASE_URL router tetap URL tunnel lama
-  # (basi) sampai router di-restart manual / server Restart; link banner
-  # memakai URL baru, callback/link internal bisa masih menunjuk URL lama.
-  # Tunnel gagal pun router sehat tidak dibunuh.
+  # Risiko: BASE_URL router tetap URL tunnel lama (basi) sampai server
+  # Restart; link banner memakai URL baru.
   terminate "$CF_PID" cloudflared 8; CF_PID=""
   CF_RETRY=0; WARNED_CF=0
   start_tunnel || true
   banner
-  [ "$TUNNEL_MODE" = quick ] && warn "URL lama sudah tidak berlaku."
+  [ "$TUNNEL_MODE" = quick ] && warn "$T_OLD_URL_DEAD"
 }
 submenu_settings(){
   show_settings
+  local line cmd rc
   while [ "$STOPPING" = 0 ]; do
-    box_top "Settings"
-    box_line "${C_GR} 1${C_R} cara ubah Startup settings"
-    box_line "${C_GR} 2${C_R} cara ubah provider/API key"
-    box_line "${C_GR} 0${C_R} back   kembali"
-    box_bot
-    printf '%s9router/settings%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"
+    rail_top "$T_SETTINGS"
+    menu_line 1 startup "$T_SET_SUB1"
+    menu_line 2 dashboard "$T_SET_SUB2"
+    menu_sep
+    menu_line 0 back "$T_BACK"
+    rail_bot
+    sub_prompt settings
     IFS= read -r -t 120 line; rc=$?
     [ "$rc" -gt 128 ] && continue
     [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
-    cmd="$(printf '%s' "$line" | tr -d '\r' | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    cmd="$(lower_trim "$line")"
     case "$cmd" in
-      1) say "Panel > server ini > tab ${C_B}Startup${C_R}."
-         say "Ubah variabel, simpan, lalu Restart."
-         say "Password/token tampil di tab itu:"
-         say "jangan bagikan screenshot Startup.";;
-      2) say "Buka link dashboard (menu url), login,"
-         say "lalu Settings untuk provider, model,"
-         say "API key, dan ganti password.";;
+      1) say "$T_SET_HOW1"; say "$T_SET_HOW2"; say "$T_SET_HOW3"; say "$T_SET_HOW4";;
+      2) say "$T_SET_HOW5"; say "$T_SET_HOW6"; say "$T_SET_HOW7";;
       0|back|q|exit|'') return 0;;
       stop) cleanup; exit 0;;
-      *) warn "${T_UNKNOWN}: ${cmd} — ${T_HELP_HINT}";;
+      *) unknown_cmd "$cmd";;
     esac
   done
 }
 submenu_logs(){
+  local line cmd rc
   while [ "$STOPPING" = 0 ]; do
-    box_top "Logs"
-    box_line "${C_GR} 1${C_R} 9router   log aplikasi"
-    box_line "${C_GR} 2${C_R} tunnel    log cloudflared"
-    box_line "${C_GR} 0${C_R} back      kembali"
-    box_bot
-    printf '%s9router/logs%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"
+    rail_top "$T_LOGS"
+    menu_line 1 9router "$T_LOG_APP"
+    menu_line 2 tunnel "$T_LOG_TUN"
+    menu_line 3 update "$T_LOG_UPD"
+    menu_sep
+    menu_line 0 back "$T_BACK"
+    rail_bot
+    sub_prompt logs
     IFS= read -r -t 120 line; rc=$?
     [ "$rc" -gt 128 ] && continue
     [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
-    cmd="$(printf '%s' "$line" | tr -d '\r' | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    cmd="$(lower_trim "$line")"
     case "$cmd" in
       1|9router) tail -n 50 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R";;
       2|tunnel) tail -n 50 "$CLOG" 2>/dev/null; printf '%s\n' "$C_R";;
+      3|update) tail -n 50 "$ULOG" 2>/dev/null; printf '%s\n' "$C_R";;
       0|back|q|exit|'') return 0;;
       stop) cleanup; exit 0;;
-      *) warn "${T_UNKNOWN}: ${cmd} — ${T_HELP_HINT}";;
+      *) unknown_cmd "$cmd";;
     esac
   done
 }
 
-for f in "$RLOG" "$CLOG" "$LOGDIR/install.log"; do
-  [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -gt 5242880 ] && : > "$f"
-done
-box_top "9Router Eggs"
-box_line "${C_DIM}9Router v$(router_version) · Node ${NODE_V} · port ${PORT}${C_R}"
-box_bot
-say "${C_DIM}[1/3]${C_R} ${T_TUNNEL} (${TUNNEL_MODE}/${PROTO})..."
-if start_tunnel; then say "      $(ok_mark) ${T_TUNNEL} OK"; else warn "${T_TUNNEL} belum jalan"; fi
-say "${C_DIM}[2/3]${C_R} ${T_ROUTER}..."
-if start_router; then
-  say "      $(ok_mark) ${T_ROUTER} OK"
-  say "${C_DIM}[3/3]${C_R} ${T_HEALTH} $(ok_mark)"
-else
-  warn "Health belum OK, cek menu logs."
-  tail -n 20 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R"
-fi
-# Cloudflared bisa OOM-kill saat spike startup router; router sudah idle
-# sekarang, retry tunnel-only SEKALI sebelum banner agar URL tampil.
-if health && [ "$TUNNEL_MODE" != off ] && ! cf_alive; then
-  warn "Tunnel mati setelah 9Router start, retry tunnel-only sekali..."
-  start_tunnel || true
-fi
-banner
-if health; then
-  [ "$PW_OK" = 1 ] && touch "$DATA_DIR/.password-seeded" && chmod 600 "$DATA_DIR/.password-seeded"
-  say "[9ROUTER] READY"
-else
-  say "[9ROUTER] NOT READY"
-fi
-[ "$CLI_MODE" = menu ] && show_help
+# --- boot: [1/4] cek/install SEBELUM tunnel+router (RAM kecil, npm peak
+# sendirian), [2/4] tunnel, [3/4] router, [4/4] health gate/rollback ---
+BOOT_NOTE=""; BOOT_DENIED_VER=""
+resolve_boot_target(){
+  BOOT_NOTE=""
+  if [ "$UPDATE_DISABLED" = 1 ]; then TARGET_ID=baked; BOOT_NOTE=symlink; return 0; fi
+  case "$MODE" in
+    pin)
+      # Pin == baked dieksekusi baked; mode/pin dipertahankan.
+      if deny_contains "$PIN_VER" && [ "$ACTIVE_ID" != "$(normalize_id "$PIN_VER")" ]; then
+        TARGET_ID="$ACTIVE_ID"; BOOT_NOTE=denied; BOOT_DENIED_VER="$PIN_VER"
+      else
+        TARGET_ID="$(normalize_id "$PIN_VER")"; BOOT_NOTE=pin
+      fi;;
+    baked) TARGET_ID=baked; BOOT_NOTE=baked;;
+    latest)
+      if [ "$UPDATE_ON_START_V" != true ]; then
+        TARGET_ID="$ACTIVE_ID"; BOOT_NOTE=auto_off
+      elif ! check_latest; then
+        TARGET_ID="$ACTIVE_ID"; BOOT_NOTE=check_fail
+      elif [ "$(semver_cmp "$LATEST_VER" "$(id_num "$ACTIVE_ID")")" = 1 ]; then
+        if deny_contains "$LATEST_VER"; then
+          TARGET_ID="$ACTIVE_ID"; BOOT_NOTE=denied; BOOT_DENIED_VER="$LATEST_VER"
+        else
+          TARGET_ID="$(normalize_id "$LATEST_VER")"; BOOT_NOTE=update
+        fi
+      else
+        TARGET_ID="$ACTIVE_ID"; BOOT_NOTE=uptodate
+      fi;;
+  esac
+  valid_id "$TARGET_ID" || TARGET_ID=baked
+  TARGET_ID="$(normalize_id "$TARGET_ID")"
+}
+boot(){
+  mkdir -p "$LOGDIR" "$DATA_DIR/db" 2>/dev/null || true
+  ensure_update_dirs || warn "$T_SYMLINK"
+  init_secrets
+  password_gate
+  [ "$UPDATE_INVALID" = 1 ] && warn "$T_UPDATE_INVALID"
+  BAKED_VERSION="$(pkg_version /usr/local/lib/node_modules/9router/package.json)"
+  if ! valid_version "$BAKED_VERSION" || [ ! -x "$BIN9" ]; then
+    log "$T_FATAL_BIN"; sleep 10; exit 1
+  fi
+  if [ "$TUNNEL_MODE" != off ] && [ ! -x "$CF" ]; then warn "$T_NO_CF"; TUNNEL_MODE=off; fi
+  CF_VERSION="$("$CF" --version 2>/dev/null | head -n1)"
+  load_state
+  clean_staging
+  local f
+  for f in "$RLOG" "$CLOG" "$ULOG" "$LOGDIR/install.log"; do
+    [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -gt 5242880 ] && : > "$f"
+  done
+  : >> "$RLOG"; : >> "$ULOG"
 
+  step_head 1 "$T_STEP_UPDATE"
+  # Marker pending switch sebelumnya: restore dulu, sebelum target/tunnel.
+  if ! pending_recovery; then
+    step_fail "$T_RESTORE_FAIL1"
+    banner
+    say ""
+    say "[9ROUTER] NOT READY"
+    if [ "$CLI_MODE" = menu ]; then say ""; show_help; fi
+    return 0
+  fi
+  resolve_boot_target
+  local old_active="$ACTIVE_ID" cand seen=" " prepared="" prc=0
+  for cand in "$TARGET_ID" "$old_active" baked; do
+    cand="$(normalize_id "$cand")"
+    case "$seen" in *" $cand "*) continue;; esac
+    seen="$seen$cand "
+    prepare_target "$cand"; prc=$?
+    if [ "$prc" = 0 ]; then prepared="$cand"; break; fi
+    if [ "$prc" = 2 ]; then
+      # Restore gagal: jangan boot kandidat, tunnel tidak dijalankan.
+      step_fail "$T_RESTORE_FAIL1"
+      banner
+      say ""
+      say "[9ROUTER] NOT READY"
+      if [ "$CLI_MODE" = menu ]; then say ""; show_help; fi
+      return 0
+    fi
+  done
+  if [ -z "$prepared" ]; then prepared=baked; BOOT_NOTE=fallback; fi
+  if [ "$prepared" != "$TARGET_ID" ]; then BOOT_NOTE=fallback; fi
+  TARGET_ID="$prepared"
+  case "$BOOT_NOTE" in
+    uptodate) step_ok "$(id_label "$TARGET_ID") · $T_UPTODATE";;
+    update) step_ok "$T_UPDATE_AVAIL $(id_label "$TARGET_ID") · $T_READY_VER";;
+    pin) step_ok "pin $(id_label "$TARGET_ID") · $T_READY_VER";;
+    baked) step_ok "baked $(id_label "$TARGET_ID")";;
+    auto_off) step_warn "$T_AUTO_OFF · $(id_label "$TARGET_ID")";;
+    check_fail) step_warn "$T_CHECK_FAIL $(id_label "$TARGET_ID")";;
+    denied) step_warn "v$BOOT_DENIED_VER $T_DENIED · $(id_label "$TARGET_ID")";;
+    symlink) step_warn "$T_SYMLINK";;
+    *) step_warn "$T_FALLBACK $(id_label "$TARGET_ID")";;
+  esac
+
+  step_head 2 "$T_STEP_TUNNEL ($TUNNEL_MODE/$PROTO)"
+  if [ "$TUNNEL_MODE" = off ]; then
+    step_warn "$T_TUNNEL_OFF"
+  elif start_tunnel; then
+    step_ok "$T_STEP_TUNNEL $T_CONNECTED"
+  else
+    step_warn "$T_TUNNEL_FAIL"
+  fi
+
+  step_head 3 "$T_STEP_ROUTER $(id_label "$TARGET_ID")"
+  local started=0 src=0
+  if [ "$PENDING_TO" = "$TARGET_ID" ]; then
+    pending_set "$PENDING_FROM" "$TARGET_ID" boot || true
+  fi
+  start_router_id "$TARGET_ID"; src=$?
+  if [ "$src" = 0 ]; then
+    started=1; step_ok "9Router $(id_label "$TARGET_ID") $T_RUNNING"
+  else
+    step_fail "9Router $(id_label "$TARGET_ID") $T_START_FAIL"
+  fi
+
+  step_head 4 "$T_STEP_HEALTH"
+  if [ "$src" = 3 ]; then
+    # Port sibuk: tanpa denylist, tunnel dimatikan, NOT READY.
+    # Snapshot direstore + marker dibersihkan agar boot berikut retry.
+    warn "$T_PORT_BUSY_BOOT"
+    if snapshot_restore; then
+      pending_clear; save_state_warn || true
+    else
+      warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
+    fi
+    terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+    step_fail "$T_NOT_HEALTHY"
+  elif [ "$src" = 4 ]; then
+    # Verify gagal: tanpa denylist, restore lalu rollback.
+    warn "$T_VERIFY_FAIL $(id_label "$TARGET_ID")"
+    if ! snapshot_restore; then
+      warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
+      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+      step_fail "$T_NOT_HEALTHY"
+    else
+      pending_clear; save_state_warn || true
+      rollback_chain "$TARGET_ID" "$old_active"; prc=$?
+      if [ "$prc" = 0 ]; then
+        step_warn "$T_ROLLBACK_OK $(id_label "$ACTIVE_ID")"
+      else
+        step_fail "$T_NOT_HEALTHY"
+        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+      fi
+    fi
+  elif [ "$started" = 1 ]; then
+    if [ "$PENDING_TO" = "$TARGET_ID" ]; then
+      pending_set "$PENDING_FROM" "$TARGET_ID" health || true
+    fi
+    if health_gate; then
+      finalize_switch "$TARGET_ID" || true
+      step_ok "$T_HEALTHY"
+    else
+      warn "$T_HEALTH_FAIL $(id_label "$TARGET_ID")."
+      deny_add "$TARGET_ID"; save_state_warn || true
+      stop_router || true
+      if ! snapshot_restore; then
+        warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
+        step_fail "$T_NOT_HEALTHY"
+        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+      else
+        rollback_chain "$TARGET_ID" "$old_active"; prc=$?
+        if [ "$prc" = 0 ]; then
+          step_warn "$T_ROLLBACK_OK $(id_label "$ACTIVE_ID")"
+        else
+          step_fail "$T_NOT_HEALTHY"
+          tail -n 20 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R"
+          # Versi belum sehat tidak dibuka ke tunnel.
+          terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+        fi
+      fi
+    fi
+  else
+    # Proses mati saat start = health gagal: denylist + rollback.
+    warn "$T_HEALTH_FAIL $(id_label "$TARGET_ID")."
+    deny_add "$TARGET_ID"; save_state_warn || true
+    stop_router || true
+    if ! snapshot_restore; then
+      warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
+      step_fail "$T_NOT_HEALTHY"
+      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+    else
+      rollback_chain "$TARGET_ID" "$old_active"; prc=$?
+      if [ "$prc" = 0 ]; then
+        step_warn "$T_ROLLBACK_OK $(id_label "$ACTIVE_ID")"
+      else
+        step_fail "$T_NOT_HEALTHY"
+        tail -n 20 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R"
+        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+      fi
+    fi
+  fi
+  # Cloudflared bisa OOM-kill saat spike startup router; router idle
+  # sekarang, retry tunnel-only SEKALI sebelum banner agar URL tampil.
+  if health && [ "$TUNNEL_MODE" != off ] && ! cf_alive; then
+    warn "$T_TUNNEL_DEAD_RETRY"; warn "$T_TUNNEL_DEAD_RETRY2"
+    start_tunnel || true
+  fi
+  banner
+  say ""
+  if health; then
+    [ "$PW_OK" = 1 ] && touch "$DATA_DIR/.password-seeded" && chmod 600 "$DATA_DIR/.password-seeded"
+    say "[9ROUTER] READY"
+  else
+    say "[9ROUTER] NOT READY"
+  fi
+  if [ "$CLI_MODE" = menu ]; then say ""; show_help; fi
+}
+
+CF_VERSION=""
 WARNED_ROUTER=0; WARNED_CF=0; CF_RETRY=0
+boot
 [ "$CLI_MODE" = menu ] && prompt
 while [ "$STOPPING" = 0 ]; do
   IFS= read -r -t 15 line; rc=$?
@@ -423,21 +1864,21 @@ while [ "$STOPPING" = 0 ]; do
     if [ "$rc" -gt 128 ]; then
       if health; then WARNED_ROUTER=0
       elif [ "$WARNED_ROUTER" = 0 ]; then
-        WARNED_ROUTER=1; say ""; warn "9Router tidak sehat. Ketik restart atau logs."
+        WARNED_ROUTER=1; say ""; warn "$T_WATCH_ROUTER"
         [ "$CLI_MODE" = menu ] && prompt
       fi
-      # Watchdog tunnel-only (jangan restart router: spike OOM).
-      # Maks 5 percobaan beruntun, jeda siklus loop 15 dtk; counter reset
-      # bila cloudflared teramati hidup, lalu baru warn manual.
+      # Watchdog tunnel-only (jangan restart router: spike OOM), hanya
+      # bila router sehat (versi belum sehat tidak dibuka ke tunnel).
+      # Maks 5 percobaan beruntun; counter reset bila tunnel hidup.
       if cf_alive; then CF_RETRY=0; WARNED_CF=0
-      elif [ "$TUNNEL_MODE" != off ] && [ "$CF_RETRY" -lt 5 ]; then
+      elif [ "$TUNNEL_MODE" != off ] && health && [ "$CF_RETRY" -lt 5 ]; then
         CF_RETRY=$((CF_RETRY+1)); say ""
-        warn "Tunnel putus, auto-restart tunnel-only (${CF_RETRY}/5)..."
-        if start_tunnel; then say "$(ok_mark) Tunnel hidup lagi."; banner
-        else warn "Auto-restart tunnel gagal (${CF_RETRY}/5)."; fi
+        warn "$T_WATCH_CF ($CF_RETRY/5)..."
+        if start_tunnel; then say "$(ok_mark) $T_WATCH_CF_OK"; banner
+        else warn "$T_WATCH_CF_FAIL ($CF_RETRY/5)."; fi
         [ "$CLI_MODE" = menu ] && prompt
-      elif [ "$TUNNEL_MODE" != off ] && [ "$WARNED_CF" = 0 ]; then
-        WARNED_CF=1; say ""; warn "Tunnel putus, URL lama tidak berlaku. Ketik restart-tunnel."
+      elif [ "$TUNNEL_MODE" != off ] && health && [ "$WARNED_CF" = 0 ]; then
+        WARNED_CF=1; say ""; warn "$T_WATCH_CF_DEAD"; warn "$T_WATCH_CF_DEAD2"
         [ "$CLI_MODE" = menu ] && prompt
       fi
       continue
@@ -445,29 +1886,31 @@ while [ "$STOPPING" = 0 ]; do
       [ -z "${line:-}" ] && { sleep 15; continue; }
     fi
   fi
-  cmd="$(printf '%s' "$line" | tr -d '\r' | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  cmd="$(lower_trim "$line")"
   case "$cmd" in
     '' ) ;;
     help|bantuan|menu|0) show_help;;
     status|1) show_status;;
     url|2) banner;;
-    settings|3) submenu_settings;;
-    restart|4) confirm "Restart 9Router?" && do_restart_router;;
-    restart-tunnel|5) confirm "Restart tunnel? URL akan berubah." && do_restart_tunnel;;
-    logs|6) submenu_logs;;
+    upgrade|update|3) submenu_upgrade;;
+    settings|4) submenu_settings;;
+    restart|5) confirm "$T_RESTART_Q" && do_restart_router;;
+    restart-tunnel|6) confirm "$T_RTUNNEL_Q" && do_restart_tunnel;;
+    logs|7) submenu_logs;;
     tunnel-logs) tail -n 50 "$CLOG" 2>/dev/null; printf '%s\n' "$C_R";;
-    clear|cls|8) printf '\033[2J\033[H'; banner; show_help;;
+    clear|cls|9)
+      if [ "$COLOR_ON" = 1 ]; then printf '\033[2J\033[H'
+      else printf '\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n'; fi
+      banner; show_help;;
     cli|cli-menu)
-      warn "CLI asli 9Router tidak dijalankan dari sini:"
-      say "instance kedua bisa mematikan server yang jalan."
-      say "Settings via menu ini atau dashboard web.";;
-    shell|7)
-      say "Shell container (perintah per-baris). Ketik exit untuk kembali."
+      warn "$T_CLI_ASLI1"; say "$T_CLI_ASLI2"; say "$T_CLI_ASLI3";;
+    shell|8)
+      say "$T_SHELL_HINT"; say "$T_SHELL_HINT2"
       SHELL_PWD=/home/container
       while true; do
-        printf '%sshell%s %s❯%s ' "$C_CY" "$C_R" "$C_GR" "$C_R"
+        sub_prompt shell
         IFS= read -r sline || break
-        scmd="$(printf '%s' "$sline" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        scmd="$(trim "$sline")"
         case "$scmd" in
           exit|quit) break;;
           stop) cleanup; exit 0;;
@@ -476,10 +1919,10 @@ while [ "$STOPPING" = 0 ]; do
           *) (cd "$SHELL_PWD" 2>/dev/null; env -u INITIAL_PASSWORD -u TUNNEL_TOKEN -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS timeout 120 bash -c "$scmd") 2>&1 || true; printf '%s' "$C_R";;
         esac
       done
-      say "Kembali ke menu 9Router Eggs.";;
-    exit|quit) say "Ketik ${C_RE}stop${C_R} untuk mematikan server.";;
+      say "$T_SHELL_BACK";;
+    exit|quit) say "$T_EXIT_HINT";;
     stop) cleanup; exit 0;;
-    *) warn "${T_UNKNOWN}: ${cmd} — ${T_HELP_HINT}";;
+    *) unknown_cmd "$cmd";;
   esac
   [ "$CLI_MODE" = menu ] && [ "$STOPPING" = 0 ] && prompt
 done
