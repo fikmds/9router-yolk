@@ -48,7 +48,12 @@ meng-expand `{{VARIABLE}}` dari `$STARTUP` lalu `exec`.
      (default): auto-update 9Router ke versi latest saat Start.
      Isi versi eksak `x.y.z` untuk pin upgrade/downgrade tertentu;
      pin mengalahkan `UPDATE_ON_START`. Lihat Update versi.
-   - Lainnya: `LANGUAGE` id/en, `CLI_COLOR`, `CLI_MODE`,
+   - `LANGUAGE` id/en = bahasa default awal CLI. Di menu CLI ada
+     `10 language` / perintah `language`/`bahasa`: pilihan
+     `1 Bahasa Indonesia` / `2 English` langsung berlaku tanpa
+     restart, tersimpan persisten, dan menang atas Startup
+     `LANGUAGE` setelah dipilih.
+   - Lainnya: `CLI_COLOR`, `CLI_MODE`,
      `TUNNEL_PROTOCOL`, `ENABLE_REQUEST_LOGS`, `HEAP_MB`.
 4. Start. Install script egg hanya menyiapkan folder data persisten.
    Saat Start, CLI mengecek update 9Router dulu (langkah [1/4]),
@@ -56,15 +61,58 @@ meng-expand `{{VARIABLE}}` dari `$STARTUP` lalu `exec`.
    muncul banner status, link dashboard/API yang bisa dipencet,
    `[9ROUTER] READY`, lalu menu CLI `9router ❯`:
    `1 status · 2 url · 3 upgrade · 4 settings · 5 restart ·
-   6 restart-tunnel · 7 logs · 8 shell · 9 clear · 0 help · stop`.
+   6 restart-tunnel · 7 logs · 8 shell · 9 clear ·
+   10 language · 0 help · stop` (nomor lama tidak digeser;
+   bahasa ditambah sebagai 10 agar muscle memory aman, juga
+   bisa dari `settings` submenu pilihan 3).
    Kata perintah lama (`status`, `url`, `settings`, `restart`,
    `restart-tunnel`, `logs`, `shell`, `clear`, `help`, `stop`)
+   plus `language`/`bahasa`/`lang`
    tetap berlaku sebagai alias.
 5. Buka link dashboard, login, buat API key untuk client `/v1`.
    API wajib key (`REQUIRE_API_KEY=true` dipaksa).
 
 Data persisten di `/home/container/.9router/` (DB + secrets).
 Reinstall tidak menghapusnya; snapshot DB dibuat sebelum reinstall.
+
+## CLI live (tanpa file status txt)
+
+Banner/status/menu/submenu **tidak membaca teks status statis dari
+file txt** (tidak ada `tunnel-url.txt`). Setiap tampil, CLI mendeteksi
+langsung saat itu juga:
+
+- proses router/tunnel hidup/mati (PID + zombie-aware) dan versi
+  proses yang benar-benar jalan dari `/proc/<pid>/cmdline`
+  (`.local/9router-versions/<versi>` vs baked image) + `package.json`;
+- health router (`/api/health` lokal), mode auto/pin/baked;
+- URL tunnel aktif: quick dari log cloudflared terakhir saat render
+  (tunnel mati = URL lama otomatis hilang), named dari `PUBLIC_URL`;
+- latest npm dari cache **memori saja** TTL 5 menit, ditampilkan
+  beserta umur data (`baru saja`/`2m lalu`/`10m lalu · basi`);
+  refresh saat status/banner dibuka bila basi (percobaan gagal
+  di-throttle 60 detik), tidak pernah ditulis ke state;
+- RAM container (cgroup, fallback `/proc/meminfo`), disk bebas +
+  persen terpakai, uptime container + router, bahasa aktif + sumbernya
+  (pilihan menu tersimpan vs default Startup).
+
+Refresh event tanpa spam redraw: watchdog (semua menu/submenu, siklus
+15 detik) hanya menggambar ulang prompt/banner bila ada event —
+tunnel pulih/URL berubah, router sehat lagi, atau auto-restart
+tunnel. Siklus diam tidak mencetak apa pun. Interface responsif
+lebar terminal (wrap per segmen/kata sejajar kolom, sempit maupun
+lebar), warna semantik, `NO_COLOR`/`CLI_COLOR=false` = nol byte ESC,
+link OSC8 clickable + URL polos kolom 0 tetap.
+
+State persisten kecil terstruktur `.local/9router-state` **hanya**
+pilihan bahasa/versi: `language`, `mode`, `pin`, `active`, `prev`,
+`last_run`, `deny`, `pending_*`. Status live tidak pernah disimpan.
+Menghapus file state mengembalikan bahasa ke Startup `LANGUAGE` dan
+versi ke variabel Startup.
+
+Test harness lokal (tanpa panel/fleet/jaringan):
+`tests/test-cli.sh` — render id/en sempit+lebar, simulasi proses
+mati/hidup + URL berubah, bahasa switch persisten, TTL latest,
+watchdog event, `NO_COLOR`.
 
 ## Update versi
 

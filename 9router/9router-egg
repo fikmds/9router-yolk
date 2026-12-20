@@ -3,8 +3,15 @@
 # Binary di image yolk (/usr/local/bin), data persisten /home/container/.9router
 # Versi baked di image = fallback. Update runtime (auto latest / pin /
 # downgrade / baked) terinstall atomik di .local/9router-versions/<versi>,
-# state persisten .local/9router-state, snapshot .local/9router-snapshot.
-# Settings konfigurasi lewat tab Startup panel + menu upgrade.
+# snapshot .local/9router-snapshot. Settings lewat tab Startup panel +
+# menu upgrade/bahasa.
+# TANPA file status txt: banner/status/menu TIDAK membaca teks status
+# statis. Setiap render mendeteksi langsung proses router/tunnel
+# (PID + /proc cmdline), health, URL tunnel aktif (log cloudflared saat
+# itu juga / PUBLIC_URL named), versi package, RAM/disk/uptime, dan
+# bahasa aktif. Latest npm hanya cache memori TTL pendek + umur data.
+# State persisten kecil terstruktur (.local/9router-state) HANYA pilihan
+# bahasa/versi: language, mode/pin/active/prev/last_run/deny/pending.
 set -u
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -27,6 +34,17 @@ export TUNNEL_GRACE_PERIOD=5s
 
 # --- Startup settings (capture + normalisasi, default aman di script) ---
 LANG_UI="$(printf '%s' "${LANGUAGE:-id}" | tr 'A-Z' 'a-z')"; case "$LANG_UI" in id|en) ;; *) LANG_UI=id;; esac
+# Startup LANGUAGE = default awal saja. Pilihan bahasa menu tersimpan di
+# state menang atasnya (dibaca dini agar boot pun berbahasa pilihan).
+LANG_ENV="$LANG_UI"; LANG_CHOICE=""; LANG_SRC=startup
+if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+  while IFS='=' read -r _lk _lv; do
+    if [ "$_lk" = language ]; then
+      case "$_lv" in id|en) LANG_CHOICE="$_lv";; esac
+    fi
+  done < "$STATE_FILE"
+fi
+if [ -n "$LANG_CHOICE" ]; then LANG_UI="$LANG_CHOICE"; LANG_SRC=menu; fi
 CLI_COLOR_V="$(printf '%s' "${CLI_COLOR:-true}" | tr 'A-Z' 'a-z')"; case "$CLI_COLOR_V" in true|false) ;; *) CLI_COLOR_V=true;; esac
 PROTO="$(printf '%s' "${TUNNEL_PROTOCOL:-http2}" | tr 'A-Z' 'a-z')"; case "$PROTO" in http2|auto|quic) ;; *) PROTO=http2;; esac
 REQ_LOGS="$(printf '%s' "${ENABLE_REQUEST_LOGS:-false}" | tr 'A-Z' 'a-z')"; case "$REQ_LOGS" in true|false) ;; *) REQ_LOGS=false;; esac
@@ -41,12 +59,12 @@ unset LANGUAGE TUNNEL_PROTOCOL CLI_COLOR HEAP_MB NINEROUTER_VERSION UPDATE_ON_ST
 MEM="${SERVER_MEMORY:-768}"; case "$MEM" in ''|*[!0-9]*) MEM=768;; esac
 [ "$MEM" -eq 0 ] && MEM=4480
 HEAP_AUTO=$((MEM-512)); [ "$HEAP_AUTO" -lt 128 ] && HEAP_AUTO=128; [ "$HEAP_AUTO" -gt 4096 ] && HEAP_AUTO=4096
-HEAP="$HEAP_AUTO"; HEAP_SRC="auto"
+HEAP="$HEAP_AUTO"; HEAP_SRC="auto"; HEAP_SRC_KIND=auto
 case "$HEAP_MB_V" in
   ''|*[!0-9]*) ;;
   *) if [ "${#HEAP_MB_V}" -le 4 ] && [ "$HEAP_MB_V" -ge 128 ]; then
-       HEAP="$HEAP_MB_V"; HEAP_SRC="manual"
-       if [ "$HEAP" -gt "$HEAP_AUTO" ]; then HEAP="$HEAP_AUTO"; HEAP_SRC="manual, dibatasi RAM"; fi
+       HEAP="$HEAP_MB_V"; HEAP_SRC="manual"; HEAP_SRC_KIND=manual
+       if [ "$HEAP" -gt "$HEAP_AUTO" ]; then HEAP="$HEAP_AUTO"; HEAP_SRC_KIND=clamped; fi
      fi;;
 esac
 export NODE_OPTIONS="--max-old-space-size=${HEAP}"
@@ -55,7 +73,6 @@ BIN9=/usr/local/bin/9router
 CF=/usr/local/bin/cloudflared
 LOGDIR=/home/container/logs
 RLOG="$LOGDIR/9router.log"; CLOG="$LOGDIR/cloudflared.log"; ULOG="$LOGDIR/update.log"
-URLFILE=/home/container/tunnel-url.txt
 ROUTER_PID=""; CF_PID=""; CHILD_PID=""; NPM_PGID=""; TUNNEL_URL=""; STOPPING=0; PROTO_EFF="$PROTO"
 WARNED_ROUTER=0; WARNED_CF=0; CF_RETRY=0; READ_LINE=""; READ_RC=0
 TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-quick}" | tr 'A-Z' 'a-z')"
@@ -69,13 +86,23 @@ CLI_MODE="${CLI_MODE:-menu}"; case "$CLI_MODE" in menu|headless) ;; *) CLI_MODE=
 NODE_V="$(node -v 2>/dev/null || echo '?')"
 # State versi (diisi load_state; default aman baked)
 MODE=baked; PIN_VER=""; ACTIVE_ID=baked; PREV_ID=baked; LAST_RUN_ID=baked
-DENY_CSV=""; LATEST_VER=""; LATEST_CHECKED=0
+DENY_CSV=""
+# Latest npm: cache MEMORI saja (tidak persisten), TTL pendek.
+LATEST_VER=""; LATEST_CHECKED=0; LATEST_ATTEMPT=0; LATEST_TTL=300
+# Hasil deteksi live terakhir (diisi detect_live tiap render).
+LIVE_ROUTER_ALIVE=0; LIVE_CF_ALIVE=0; LIVE_HEALTH=0; LIVE_TUNNEL_URL=""
+LIVE_ACTIVE_ID=baked; LIVE_ACTIVE_VER=""; LIVE_BAKED_VER=""
+LIVE_RAM_TXT=""; LIVE_DISK_TXT=""; LIVE_UPTIME_TXT=""; LIVE_ROUTER_UPTIME_TXT=""
+LAST_SEEN_URL="__unset__"; CF_VERSION=""
 UPDATE_DISABLED=0; SNAPSHOT_OK=1; SNAP_TAKEN=0; TARGET_ID=baked; ROUTER_BIN="$BIN9"
 PENDING_FROM=""; PENDING_TO=""; PENDING_PHASE=""
 FORCE_REINSTALL=0; MANUAL_SWITCH=0; BOOT_ABORT=0
 BAKED_VERSION=""
 
 # --- bahasa: SEMUA string render lewat T_* (id/en total) ---
+# apply_language bisa dipanggil ulang saat menu bahasa diganti: berlaku
+# langsung tanpa restart (semua render berikutnya memakai T_* baru).
+apply_language(){
 if [ "$LANG_UI" = en ]; then
   T_STEP_UPDATE="Checking 9Router update"; T_STEP_TUNNEL="Cloudflare tunnel"
   T_STEP_ROUTER="Starting 9Router"; T_STEP_HEALTH="Health check"
@@ -197,6 +224,15 @@ if [ "$LANG_UI" = en ]; then
   T_BUDGET1="Worst case ~12 min; router is down meanwhile."
   T_ROUTER_STAYS="Router keeps running."
   T_FORCE="Manual retry: force reinstall."
+  T_M_LANGUAGE="language / bahasa"; T_LANGUAGE_LABEL="Language"
+  T_LANG_FROM_MENU="saved menu choice"; T_LANG_FROM_STARTUP="Startup default"
+  T_LANG_HINT1="Applies immediately, no restart needed."
+  T_LANG_HINT2="Saved choice wins over Startup LANGUAGE."
+  T_LANG_CHANGED="Language:"; T_LANG_SESSION_ONLY="Applied this session only; state could not be saved."
+  T_SET_LANG_HINT="Language: menu 10 (language/bahasa), instant."
+  T_AGE_JUST="just now"; T_AGE_AGO="ago"; T_AGE_HOUR="h"; T_AGE_STALE="stale"
+  T_USED="used"; T_ROUTER_BACK="9Router is healthy again."
+  T_URL_CHANGED="Tunnel URL changed."
 else
   T_STEP_UPDATE="Cek update 9Router"; T_STEP_TUNNEL="Tunnel Cloudflare"
   T_STEP_ROUTER="Menyalakan 9Router"; T_STEP_HEALTH="Cek health"
@@ -318,8 +354,25 @@ else
   T_BUDGET1="Terburuk ~12 menit; router mati selama proses."
   T_ROUTER_STAYS="Router tetap jalan."
   T_FORCE="Coba manual: install ulang paksa."
+  T_M_LANGUAGE="bahasa / language"; T_LANGUAGE_LABEL="Bahasa"
+  T_LANG_FROM_MENU="pilihan menu tersimpan"; T_LANG_FROM_STARTUP="default Startup"
+  T_LANG_HINT1="Langsung berlaku, tanpa restart."
+  T_LANG_HINT2="Pilihan tersimpan menang atas Startup LANGUAGE."
+  T_LANG_CHANGED="Bahasa:"; T_LANG_SESSION_ONLY="Berlaku sesi ini saja; state gagal disimpan."
+  T_SET_LANG_HINT="Bahasa: menu 10 (language/bahasa), langsung berlaku."
+  T_AGE_JUST="baru saja"; T_AGE_AGO="lalu"; T_AGE_HOUR="j"; T_AGE_STALE="basi"
+  T_USED="terpakai"; T_ROUTER_BACK="9Router sehat lagi."
+  T_URL_CHANGED="URL tunnel berubah."
 fi
-[ "$HEAP_SRC" = "manual, dibatasi RAM" ] && HEAP_SRC="$T_HEAP_CLAMP"
+case "$HEAP_SRC_KIND" in
+  clamped) HEAP_SRC="$T_HEAP_CLAMP";;
+  manual) HEAP_SRC="manual";;
+  *) HEAP_SRC="auto";;
+esac
+}
+apply_language
+lang_name(){ if [ "$1" = en ]; then printf 'English'; else printf 'Bahasa Indonesia'; fi; }
+lang_source_txt(){ if [ "$LANG_SRC" = menu ]; then printf '%s' "$T_LANG_FROM_MENU"; else printf '%s' "$T_LANG_FROM_STARTUP"; fi; }
 
 # --- warna semantik: judul bold polos, rail/angka cyan, ●✓ hijau,
 # [!] kuning, stop merah, metadata dim, URL underline cyan + OSC8.
@@ -333,20 +386,114 @@ else
   C_YE=$'\033[33m'; C_RE=$'\033[31m'; C_DIM=$'\033[2m'; C_UL=$'\033[4;36m'
 fi
 say(){ printf '%s\n' "$*"; }
+# Lebar terminal live (COLUMNS panel / tput), di-clamp agar sempit-lebar
+# sama rapi. Render tidak pernah mengasumsikan lebar tetap.
+term_width(){
+  local w="${COLUMNS:-}"
+  case "$w" in ''|*[!0-9]*) w="$(tput cols 2>/dev/null)";; esac
+  case "$w" in ''|*[!0-9]*) w=80;; esac
+  [ "$w" -lt 40 ] && w=40; [ "$w" -gt 110 ] && w=110
+  printf '%s' "$w"
+}
+visible_len(){ # panjang tanpa escape ANSI (perkiraan aman untuk wrap)
+  local esc=$'\033' plain
+  plain="$(printf '%s' "$1" | sed "s/${esc}\\[[0-9;]*m//g")"
+  printf '%s' "${#plain}"
+}
 rail_top(){ printf '%s╭─%s %s%s%s\n' "$C_CY" "$C_R" "$C_B" "$1" "$C_R"; }
-rail_line(){ printf '%s│%s %s\n' "$C_CY" "$C_R" "$1"; }
 rail_bot(){ printf '%s╰─%s\n' "$C_CY" "$C_R"; }
-# Grid label kolom tetap: label 9 char, nilai mulai kolom yang sama.
-grid_line(){ printf '%s│%s %-9s %s\n' "$C_CY" "$C_R" "$1" "$2"; }
+# Baris rail dengan wrap kata sejajar indentasi (sempit tidak meluber).
+rail_line(){
+  local w avail rest word cur=""
+  w="$(term_width)"; avail=$((w-2)); [ "$avail" -lt 16 ] && avail=16
+  if [ "$(visible_len "$1")" -le "$avail" ]; then
+    printf '%s│%s %s\n' "$C_CY" "$C_R" "$1"; return 0
+  fi
+  rest="$1"
+  while [ -n "$rest" ]; do
+    case "$rest" in *" "*) word="${rest%% *}"; rest="${rest#* }";; *) word="$rest"; rest="";; esac
+    if [ -z "$cur" ]; then cur="$word"
+    elif [ $(( $(visible_len "$cur") + 1 + $(visible_len "$word") )) -le "$avail" ]; then cur="$cur $word"
+    else printf '%s│%s %s\n' "$C_CY" "$C_R" "$cur"; cur="$word"; fi
+  done
+  [ -n "$cur" ] && printf '%s│%s %s\n' "$C_CY" "$C_R" "$cur"
+}
+# Teks bebas dengan wrap kata selebar terminal (hint/warn sempit rapi).
+say_wrap(){
+  local w avail rest word cur=""
+  w="$(term_width)"; avail="$w"
+  if [ "$(visible_len "$1")" -le "$avail" ]; then say "$1"; return 0; fi
+  rest="$1"
+  while [ -n "$rest" ]; do
+    case "$rest" in *" "*) word="${rest%% *}"; rest="${rest#* }";; *) word="$rest"; rest="";; esac
+    if [ -z "$cur" ]; then cur="$word"
+    elif [ $(( $(visible_len "$cur") + 1 + $(visible_len "$word") )) -le "$avail" ]; then cur="$cur $word"
+    else say "$cur"; cur="$word"; fi
+  done
+  [ -n "$cur" ] && say "$cur"
+}
+# Grid label kolom tetap; nilai panjang di-wrap per segmen " · " dengan
+# lanjutan sejajar di bawah nilai (bukan meluber / terpotong).
+_grid_line(){ # lebar-label label nilai
+  local lw="$1" label="$2" value="$3" w avail rest seg cur="" first=1
+  w="$(term_width)"; avail=$((w-lw-3)); [ "$avail" -lt 16 ] && avail=16
+  rest="$value"
+  while [ -n "$rest" ]; do
+    case "$rest" in *" · "*) seg="${rest%% · *}"; rest="${rest#* · }";; *) seg="$rest"; rest="";; esac
+    if [ -z "$cur" ]; then cur="$seg"
+    elif [ $(( $(visible_len "$cur") + 3 + $(visible_len "$seg") )) -le "$avail" ]; then cur="$cur · $seg"
+    else
+      if [ "$first" = 1 ]; then printf '%s│%s %-*s %s\n' "$C_CY" "$C_R" "$lw" "$label" "$cur"; first=0
+      else printf '%s│%s %-*s %s\n' "$C_CY" "$C_R" "$lw" "" "$cur"; fi
+      cur="$seg"
+    fi
+  done
+  if [ "$first" = 1 ]; then printf '%s│%s %-*s %s\n' "$C_CY" "$C_R" "$lw" "$label" "$cur"
+  else printf '%s│%s %-*s %s\n' "$C_CY" "$C_R" "$lw" "" "$cur"; fi
+}
+grid_line(){ _grid_line 9 "$1" "$2"; }
+setting_line(){ _grid_line 18 "$1" "$2"; }
+menu_cmd_width(){ if [ "$(term_width)" -lt 64 ]; then printf '13'; else printf '15'; fi; }
 menu_line(){ # nomor perintah deskripsi [dim deskripsi saja]
-  if [ "${4:-0}" = 1 ]; then
-    printf '%s│%s %s%s%s  %-15s %s%s%s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$2" "$C_DIM" "$3" "$C_R"
+  local cmdw w avail rest word cur="" first=1 dim="${4:-0}"
+  cmdw="$(menu_cmd_width)"; w="$(term_width)"; avail=$((w-cmdw-7))
+  [ "$avail" -lt 12 ] && avail=12
+  rest="$3"
+  while [ -n "$rest" ]; do
+    case "$rest" in *" "*) word="${rest%% *}"; rest="${rest#* }";; *) word="$rest"; rest="";; esac
+    if [ -z "$cur" ]; then cur="$word"
+    elif [ $(( ${#cur} + 1 + ${#word} )) -le "$avail" ]; then cur="$cur $word"
+    else
+      if [ "$first" = 1 ]; then
+        if [ "$dim" = 1 ]; then printf '%s│%s %s%-2s%s  %-*s %s%s%s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$cmdw" "$2" "$C_DIM" "$cur" "$C_R"
+        else printf '%s│%s %s%-2s%s  %-*s %s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$cmdw" "$2" "$cur"; fi
+        first=0
+      else
+        if [ "$dim" = 1 ]; then printf '%s│%s %*s%s%s%s\n' "$C_CY" "$C_R" $((cmdw+5)) "" "$C_DIM" "$cur" "$C_R"
+        else printf '%s│%s %*s%s\n' "$C_CY" "$C_R" $((cmdw+5)) "" "$cur"; fi
+      fi
+      cur="$word"
+    fi
+  done
+  if [ "$first" = 1 ]; then
+    if [ "$dim" = 1 ]; then printf '%s│%s %s%-2s%s  %-*s %s%s%s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$cmdw" "$2" "$C_DIM" "$cur" "$C_R"
+    else printf '%s│%s %s%-2s%s  %-*s %s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$cmdw" "$2" "$cur"; fi
   else
-    printf '%s│%s %s%s%s  %-15s %s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$2" "$3"
+    if [ "$dim" = 1 ]; then printf '%s│%s %*s%s%s%s\n' "$C_CY" "$C_R" $((cmdw+5)) "" "$C_DIM" "$cur" "$C_R"
+    else printf '%s│%s %*s%s\n' "$C_CY" "$C_R" $((cmdw+5)) "" "$cur"; fi
   fi
 }
-menu_sep(){ printf '%s│%s %s────────────────%s\n' "$C_CY" "$C_R" "$C_DIM" "$C_R"; }
-stop_line(){ printf '%s│%s    %sstop%s            %s\n' "$C_CY" "$C_R" "$C_RE" "$C_R" "$1"; }
+menu_sep(){
+  local w n line="" i
+  w="$(term_width)"; n=$((w-2)); [ "$n" -gt 34 ] && n=34; [ "$n" -lt 12 ] && n=12
+  for i in $(seq 1 "$n"); do line="${line}─"; done
+  printf '%s│%s %s%s%s\n' "$C_CY" "$C_R" "$C_DIM" "$line" "$C_R"
+}
+stop_line(){
+  local cmdw pad
+  cmdw="$(menu_cmd_width)"; pad=$((cmdw-4))
+  printf '%s│%s     %sstop%s%*s %s\n' "$C_CY" "$C_R" "$C_RE" "$C_R" "$pad" "" "$1"
+}
 sanitize_token(){ printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '?' | cut -c1-"${2:-24}"; }
 unknown_cmd(){
   warn "$T_UNKNOWN: $(sanitize_token "$1" 12)"
@@ -364,7 +511,7 @@ ok_mark(){ printf '%s✓%s' "$C_GR" "$C_R"; }
 fail_mark(){ printf '%s✗%s' "$C_RE" "$C_R"; }
 dot(){ if [ "$1" = 1 ]; then printf '%s●%s' "$C_GR" "$C_R"; else printf '%s●%s' "$C_RE" "$C_R"; fi; }
 log(){ printf '%s[9router]%s %s\n' "$C_DIM" "$C_R" "$*"; }
-warn(){ printf '%s[!]%s %s\n' "$C_YE" "$C_R" "$*"; }
+warn(){ say_wrap "${C_YE}[!]${C_R} $*"; }
 step_head(){ printf '%s[%s/4]%s %s...\n' "$C_CY" "$1" "$C_R" "$2"; }
 step_ok(){ printf '      %s %s\n' "$(ok_mark)" "$*"; }
 step_warn(){ printf '      %s[!]%s %s\n' "$C_YE" "$C_R" "$*"; }
@@ -458,7 +605,6 @@ cleanup(){
   [ -n "$CHILD_PID" ] && terminate "$CHILD_PID" "$T_PROCESS" 5
   terminate "$CF_PID" cloudflared 8
   terminate "$ROUTER_PID" 9Router 10
-  rm -f "$URLFILE"
   log "$T_DONE_OFFLINE"
 }
 trap 'cleanup; exit 0' TERM INT HUP
@@ -518,7 +664,9 @@ prune_versions(){
   done
 }
 
-# --- state persisten: mode latest|pin:<v>|baked + aktif/prev/last/deny ---
+# --- state persisten kecil: HANYA pilihan bahasa/versi ---
+# language + mode/pin/active/prev/last_run/deny/pending. Status live
+# (proses/URL/health/latest/RAM) TIDAK pernah ditulis ke state/txt.
 # Env hanya nilai AWAL (state belum ada). Pin/downgrade menu tidak ditimpa
 # Start berikutnya. Tulis atomik tmp+rename.
 save_state(){
@@ -526,14 +674,13 @@ save_state(){
   [ -L "$STATE_FILE" ] && return 1
   local tmp="$STATE_FILE.tmp.$$"
   {
+    printf 'language=%s\n' "$LANG_CHOICE"
     printf 'mode=%s\n' "$MODE"
     printf 'pin=%s\n' "$PIN_VER"
     printf 'active=%s\n' "$ACTIVE_ID"
     printf 'prev=%s\n' "$PREV_ID"
     printf 'last_run=%s\n' "$LAST_RUN_ID"
     printf 'deny=%s\n' "$DENY_CSV"
-    printf 'latest=%s\n' "$LATEST_VER"
-    printf 'checked=%s\n' "$LATEST_CHECKED"
     printf 'pending_from=%s\n' "$PENDING_FROM"
     printf 'pending_to=%s\n' "$PENDING_TO"
     printf 'pending_phase=%s\n' "$PENDING_PHASE"
@@ -559,6 +706,7 @@ load_state(){
     while IFS='=' read -r k v; do
       v="$(trim "$v")"
       case "$k" in
+        language) case "$v" in id|en) LANG_CHOICE="$v"; LANG_UI="$v"; LANG_SRC=menu;; esac;;
         mode) case "$v" in latest|pin|baked) MODE="$v";; esac;;
         pin) valid_version "$v" && PIN_VER="$v";;
         active) valid_id "$v" && ACTIVE_ID="$v";;
@@ -568,14 +716,14 @@ load_state(){
           oldIFS="$IFS"; IFS=,
           for dv in $v; do valid_version "$dv" && deny_clean="${deny_clean:+$deny_clean,}$dv"; done
           IFS="$oldIFS"; DENY_CSV="$deny_clean";;
-        latest) valid_version "$v" && LATEST_VER="$v";;
-        checked) case "$v" in ''|*[!0-9]*) ;; *) LATEST_CHECKED="$v";; esac;;
+        latest|checked) ;; # cache lama diabaikan: latest kini memori saja
         pending_from) valid_id "$v" && PENDING_FROM="$v";;
         pending_to) valid_id "$v" && PENDING_TO="$v";;
         pending_phase) case "$v" in snapshot|install|boot|health) PENDING_PHASE="$v";; esac;;
       esac
     done < "$STATE_FILE"
     if [ "$MODE" = pin ] && ! valid_version "$PIN_VER"; then MODE=baked; PIN_VER=""; fi
+    apply_language
     ACTIVE_ID="$(normalize_id "$ACTIVE_ID")"
     PREV_ID="$(normalize_id "$PREV_ID")"
     LAST_RUN_ID="$(normalize_id "$LAST_RUN_ID")"
@@ -612,16 +760,16 @@ load_state(){
 locked_curl(){ # argumen curl; tanpa secret, tanpa proxy/config user
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     HOME=/home/container LANG=C.UTF-8 \
-    curl -q --proto '=https' --tlsv1.2 -fsS -m 6 --max-filesize 65536 \
+    curl -q --proto '=https' --tlsv1.2 -fsS -m "${CURL_TIMEOUT:-6}" --max-filesize 65536 \
     --noproxy '*' "$@" 2>/dev/null
 }
-check_latest(){ # 0 ok (LATEST_VER terisi+cache), 1 gagal (fallback)
-  local out v
+check_latest(){ # $1 timeout dtk (default 6); cache MEMORI, TTL di refresh_*
+  local out v CURL_TIMEOUT="${1:-6}"
+  LATEST_ATTEMPT="$(date +%s 2>/dev/null || echo 0)"
   out="$(locked_curl "$REGISTRY/-/package/9router/dist-tags")" || return 1
   v="$(printf '%s' "$out" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const j=JSON.parse(d);if(typeof j.latest==="string")process.stdout.write(j.latest)}catch(e){}})' 2>/dev/null)"
   valid_version "$v" || return 1
   LATEST_VER="$v"; LATEST_CHECKED="$(date +%s 2>/dev/null || echo 0)"
-  save_state_warn || true
   return 0
 }
 version_exists(){ # 0 ada, 1 tidak ada (404), 2 tidak jelas
@@ -1020,14 +1168,14 @@ wait_port_free(){ # buktikan PID lama mati + port bebas sebelum start baru
 # --- tunnel (logika terbukti live; GOMEMLIMIT/GOGC anti-OOM dipertahankan) ---
 start_tunnel_once(){
   local proto="$1"
-  TUNNEL_URL=""; rm -f "$URLFILE"; : > "$CLOG"
+  TUNNEL_URL=""; : > "$CLOG"
   if [ "$TUNNEL_MODE" = named ]; then
     [ -n "${TUNNEL_TOKEN:-}" ] || return 2
     env -u INITIAL_PASSWORD -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS GOMEMLIMIT=96MiB GOGC=50 TUNNEL_TOKEN="$TUNNEL_TOKEN" "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" run </dev/null >>"$CLOG" 2>&1 &
     CF_PID=$!
     local i; for i in $(seq 1 30); do
       if grep -q "Registered tunnel connection" "$CLOG" 2>/dev/null; then
-        TUNNEL_URL="${PUBLIC_URL:-}"; [ -n "$TUNNEL_URL" ] && printf '%s\n' "$TUNNEL_URL" > "$URLFILE"
+        TUNNEL_URL="${PUBLIC_URL:-}"
         PROTO_EFF="$proto"; return 0
       fi
       cf_alive || break; sleep 1
@@ -1038,15 +1186,15 @@ start_tunnel_once(){
   env -u INITIAL_PASSWORD -u TUNNEL_TOKEN -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS GOMEMLIMIT=96MiB GOGC=50 "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" --url "http://127.0.0.1:${PORT}" </dev/null >>"$CLOG" 2>&1 &
   CF_PID=$!
   local i; for i in $(seq 1 35); do
-    TUNNEL_URL="$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CLOG" 2>/dev/null | head -n1)"
-    [ -n "$TUNNEL_URL" ] && { printf '%s\n' "$TUNNEL_URL" > "$URLFILE"; PROTO_EFF="$proto"; return 0; }
+    TUNNEL_URL="$(detect_tunnel_url)"
+    [ -n "$TUNNEL_URL" ] && { PROTO_EFF="$proto"; return 0; }
     cf_alive || break; sleep 1
   done
   cf_alive && kill -TERM "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null; CF_PID=""
   return 1
 }
 start_tunnel(){
-  TUNNEL_URL=""; rm -f "$URLFILE"
+  TUNNEL_URL=""
   [ "$TUNNEL_MODE" = off ] && return 0
   [ -x "$CF" ] || { warn "$T_NO_CF"; return 1; }
   if [ "$TUNNEL_MODE" = quick ] && { [ -f "$HOME/.cloudflared/config.yml" ] || [ -f "$HOME/.cloudflared/config.yaml" ]; }; then
@@ -1070,15 +1218,31 @@ start_tunnel(){
 # sehat (versi belum sehat tidak dibuka ke tunnel). Return 0 bila ada
 # event tercetak (caller gambar ulang prompt), 1 bila diam.
 watchdog_tick(){
+  local event=0 live_url
   if ! health; then
     if [ "$WARNED_ROUTER" = 0 ]; then
       WARNED_ROUTER=1; say ""; warn "$T_WATCH_ROUTER"; return 0
     fi
     return 1
   fi
-  WARNED_ROUTER=0
-  [ "$TUNNEL_MODE" = off ] && return 1
-  if cf_alive; then CF_RETRY=0; WARNED_CF=0; return 1; fi
+  if [ "$WARNED_ROUTER" = 1 ]; then
+    WARNED_ROUTER=0; event=1; say ""; say "$(ok_mark) $T_ROUTER_BACK"
+  fi
+  if [ "$TUNNEL_MODE" = off ]; then
+    [ "$event" = 1 ] && { banner; return 0; }
+    return 1
+  fi
+  if cf_alive; then
+    CF_RETRY=0; WARNED_CF=0
+    live_url="$(detect_tunnel_url)"
+    if [ "$LAST_SEEN_URL" != "__unset__" ] && [ -n "$live_url" ] \
+       && [ "$live_url" != "$LAST_SEEN_URL" ]; then
+      say ""; say "$(ok_mark) $T_URL_CHANGED"; banner; return 0
+    fi
+    LAST_SEEN_URL="$live_url"
+    [ "$event" = 1 ] && { banner; return 0; }
+    return 1
+  fi
   if [ "$CF_RETRY" -lt 5 ]; then
     CF_RETRY=$((CF_RETRY+1)); say ""
     warn "$T_WATCH_CF ($CF_RETRY/5)..."
@@ -1138,7 +1302,7 @@ read_watchdog(){
 start_router_id(){ # $1 id; 0 jalan, 1 proses mati, 3 port sibuk, 4 verify gagal
   verify_id "$1" || return 4
   wait_port_free || return 3
-  local base="${PUBLIC_URL:-$TUNNEL_URL}"
+  local base="${PUBLIC_URL:-$(detect_tunnel_url)}"
   [ -z "$base" ] && base="http://127.0.0.1:${PORT}"
   export BASE_URL="$base" NEXT_PUBLIC_BASE_URL="$base"
   : >> "$RLOG"
@@ -1345,11 +1509,139 @@ switch_flow(){ # $1 target id
   return 2
 }
 
-# --- teks mode/versi untuk banner/status/upgrade ---
+# --- deteksi LIVE saat render (tanpa file status txt) ---
+# Dipanggil banner/status/menu/submenu setiap tampil. Sumber kebenaran
+# saat itu juga: PID hidup/zombie, /proc/<pid>/cmdline (versi proses
+# yang benar-benar jalan), package.json di disk, health HTTP lokal,
+# log cloudflared terakhir (URL quick aktif), /proc/meminfo+cgroup,
+# df, /proc/uptime. URL lama otomatis hilang bila tunnel mati.
+pkg_version_file(){ # package.json -> versi (parse langsung, tanpa node)
+  sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$1" 2>/dev/null | head -n1
+}
+detect_tunnel_url(){ # URL aktif sekarang; kosong bila tunnel mati/off
+  cf_alive || return 0
+  case "$TUNNEL_MODE" in
+    named) printf '%s' "${PUBLIC_URL:-}";;
+    quick) grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CLOG" 2>/dev/null | tail -n1;;
+  esac
+}
+format_age(){ # detik -> "baru saja" / "2m lalu" / "1j 5m lalu" / "2d ..."
+  local s="$1"
+  case "$s" in ''|*[!0-9]*) s=0;; esac
+  if [ "$s" -lt 45 ]; then printf '%s' "$T_AGE_JUST"
+  elif [ "$s" -lt 3600 ]; then printf '%sm %s' $((s/60)) "$T_AGE_AGO"
+  elif [ "$s" -lt 86400 ]; then printf '%s%s %sm %s' $((s/3600)) "$T_AGE_HOUR" $(((s%3600)/60)) "$T_AGE_AGO"
+  else printf '%sd %s%s %s' $((s/86400)) $(((s%86400)/3600)) "$T_AGE_HOUR" "$T_AGE_AGO"; fi
+}
+format_uptime(){ # detik -> "3d 4j 5m" / "4j 5m" / "5m" / "30s"
+  local s="$1"
+  case "$s" in ''|*[!0-9]*) s=0;; esac
+  if [ "$s" -ge 86400 ]; then printf '%sd %s%s %sm' $((s/86400)) $(((s%86400)/3600)) "$T_AGE_HOUR" $(((s%3600)/60))
+  elif [ "$s" -ge 3600 ]; then printf '%s%s %sm' $((s/3600)) "$T_AGE_HOUR" $(((s%3600)/60))
+  elif [ "$s" -ge 60 ]; then printf '%sm' $((s/60))
+  else printf '%ss' "$s"; fi
+}
+latest_age_txt(){
+  local now age
+  if [ "$LATEST_CHECKED" -le 0 ] 2>/dev/null; then printf '%s' "$T_NOT_CHECKED"; return 0; fi
+  now="$(date +%s 2>/dev/null || echo 0)"; age=$((now-LATEST_CHECKED))
+  [ "$age" -lt 0 ] && age=0
+  if [ "$age" -gt "$LATEST_TTL" ]; then printf '%s · %s' "$(format_age "$age")" "$T_AGE_STALE"
+  else printf '%s' "$(format_age "$age")"; fi
+}
+# Refresh latest hanya bila cache basi (>TTL); percobaan gagal di-throttle
+# 60 dtk agar status dibuka berulang tidak spam jaringan/redraw.
+refresh_latest_if_stale(){
+  local now
+  now="$(date +%s 2>/dev/null || echo 0)"
+  if [ "$LATEST_CHECKED" -gt 0 ] 2>/dev/null && [ $((now-LATEST_CHECKED)) -lt "$LATEST_TTL" ]; then return 0; fi
+  if [ "$LATEST_ATTEMPT" -gt 0 ] 2>/dev/null && [ $((now-LATEST_ATTEMPT)) -lt 60 ]; then return 0; fi
+  check_latest 3 || true
+}
+detect_live(){ # health+resource selalu dicek (lokal, murah); argumen diabaikan
+  local cmd v pkg
+  LIVE_ROUTER_ALIVE=0; router_alive && LIVE_ROUTER_ALIVE=1
+  LIVE_CF_ALIVE=0; cf_alive && LIVE_CF_ALIVE=1
+  LIVE_HEALTH=0; health && LIVE_HEALTH=1
+  LIVE_TUNNEL_URL="$(detect_tunnel_url)"
+  TUNNEL_URL="$LIVE_TUNNEL_URL" # sinkron internal BASE_URL; render pakai LIVE_*
+  LIVE_BAKED_VER="$(pkg_version_file /usr/local/lib/node_modules/9router/package.json)"
+  valid_version "$LIVE_BAKED_VER" || LIVE_BAKED_VER="$BAKED_VERSION"
+  # Versi proses yang benar-benar jalan dari cmdline, bukan state.
+  LIVE_ACTIVE_ID="$ACTIVE_ID"; LIVE_ACTIVE_VER=""
+  if [ "$LIVE_ROUTER_ALIVE" = 1 ]; then
+    cmd="$(tr '\0' ' ' < "/proc/$ROUTER_PID/cmdline" 2>/dev/null)"
+    case "$cmd" in
+      *"/9router-versions/"*)
+        v="$(printf '%s' "$cmd" | sed -n 's#.*/9router-versions/\([0-9][0-9.]*\)/.*#\1#p')"
+        if valid_version "$v"; then LIVE_ACTIVE_ID="$v"; LIVE_ACTIVE_VER="$v"; fi;;
+      *"/usr/local/"*|*"$BIN9"*) LIVE_ACTIVE_ID=baked;;
+    esac
+  fi
+  if [ -z "$LIVE_ACTIVE_VER" ]; then
+    if [ "$LIVE_ACTIVE_ID" = baked ]; then LIVE_ACTIVE_VER="$LIVE_BAKED_VER"
+    else
+      pkg="$VERSIONS_DIR/$LIVE_ACTIVE_ID/lib/node_modules/9router/package.json"
+      LIVE_ACTIVE_VER="$(pkg_version_file "$pkg")"
+      valid_version "$LIVE_ACTIVE_VER" || LIVE_ACTIVE_VER="$LIVE_ACTIVE_ID"
+    fi
+  fi
+  # RAM: cgroup container bila ada, fallback /proc/meminfo.
+  LIVE_RAM_TXT=""
+  local cur="" max="" total_kb avail_kb
+  if [ -r /sys/fs/cgroup/memory.current ] && [ -r /sys/fs/cgroup/memory.max ]; then
+    cur="$(cat /sys/fs/cgroup/memory.current 2>/dev/null)"; max="$(cat /sys/fs/cgroup/memory.max 2>/dev/null)"
+  elif [ -r /sys/fs/cgroup/memory/memory.usage_in_bytes ] && [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+    cur="$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null)"; max="$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)"
+  fi
+  case "$cur" in ''|*[!0-9]*) cur="";; esac
+  case "$max" in ''|*[!0-9]*|max) max="";; esac
+  if [ -n "$cur" ] && [ -n "$max" ] && [ "$max" -gt 0 ] && [ "$max" -lt 1099511627776 ]; then
+    LIVE_RAM_TXT="$((cur/1048576))/$((max/1048576)) MB"
+  else
+    total_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)"
+    avail_kb="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null)"
+    case "$total_kb" in ''|*[!0-9]*) total_kb=0;; esac
+    case "$avail_kb" in ''|*[!0-9]*) avail_kb=0;; esac
+    if [ "$total_kb" -gt 0 ]; then LIVE_RAM_TXT="$(((total_kb-avail_kb)/1024))/$((total_kb/1024)) MB"; fi
+  fi
+  LIVE_DISK_TXT="$({ df -Pk /home/container 2>/dev/null || df -Pk . 2>/dev/null; } | awk -v free="$T_FREE" -v used="$T_USED" 'NR==2{printf "%d MB %s · %s %s", $4/1024, free, $5, used}')"
+  local up start_ticks clk
+  up="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)"; case "$up" in ''|*[!0-9]*) up=0;; esac
+  LIVE_UPTIME_TXT="$(format_uptime "$up")"
+  LIVE_ROUTER_UPTIME_TXT=""
+  if [ "$LIVE_ROUTER_ALIVE" = 1 ]; then
+    start_ticks="$(sed 's/^.*) //' "/proc/$ROUTER_PID/stat" 2>/dev/null | awk '{print $20}')"
+    clk="$(getconf CLK_TCK 2>/dev/null)"; case "$clk" in ''|*[!0-9]*|0) clk=100;; esac
+    case "$start_ticks" in ''|*[!0-9]*) ;;
+      *) local rup=$((up - start_ticks/clk)); [ "$rup" -lt 0 ] && rup=0
+         LIVE_ROUTER_UPTIME_TXT="$(format_uptime "$rup")";; esac
+  fi
+}
+live_router_txt(){
+  local st
+  if [ "$LIVE_HEALTH" = 1 ]; then st="$T_OK"; else st="$T_UNHEALTHY"; fi
+  if [ "$LIVE_ROUTER_ALIVE" = 1 ]; then
+    printf '%s v%s · %s · %s' "$(dot "$LIVE_HEALTH")" "${LIVE_ACTIVE_VER:-—}" "$st" "$T_RUNNING"
+  else
+    printf '%s v%s · %s · %s' "$(dot 0)" "${LIVE_ACTIVE_VER:-—}" "$st" "$T_STOPPED"
+  fi
+}
+live_tunnel_txt(){
+  local st
+  if [ "$TUNNEL_MODE" = off ]; then st="$T_TUNNEL_OFF"
+  elif [ "$LIVE_CF_ALIVE" = 1 ]; then st="$T_CONNECTED"
+  else st="$T_TUNNEL_FAIL"; fi
+  printf '%s %s · %s · port %s · %s' "$(dot "$LIVE_CF_ALIVE")" "$TUNNEL_MODE" "$PROTO_EFF" "$PORT" "$st"
+}
+live_lang_txt(){ printf '%s (%s) · %s' "$(lang_name "$LANG_UI")" "$LANG_UI" "$(lang_source_txt)"; }
+
+# --- teks mode/versi untuk banner/status/upgrade (dari LIVE_*) ---
 mode_value(){
   local active_num latest_cmp=""
-  active_num="$(id_num "$ACTIVE_ID")"
-  [ -n "$LATEST_VER" ] && latest_cmp="$(semver_cmp "$LATEST_VER" "$active_num")"
+  active_num="${LIVE_ACTIVE_VER:-$(id_num "$ACTIVE_ID")}"
+  valid_version "$active_num" || active_num="$(id_num "$ACTIVE_ID")"
+  [ -n "$LATEST_VER" ] && valid_version "$active_num" && latest_cmp="$(semver_cmp "$LATEST_VER" "$active_num")"
   case "$MODE" in
     latest)
       if [ -z "$LATEST_VER" ]; then printf 'auto · %s%s%s' "$C_DIM" "$T_NOT_CHECKED" "$C_R"
@@ -1367,41 +1659,41 @@ mode_value(){
       else printf 'baked · %s—%s' "$C_DIM" "$C_R"; fi;;
   esac
 }
-version_value(){
+latest_value(){
   if [ -n "$LATEST_VER" ]; then
-    printf 'baked v%s · %s v%s' "$BAKED_VERSION" "$T_LATEST" "$LATEST_VER"
+    printf 'v%s · %s%s%s' "$LATEST_VER" "$C_DIM" "$(latest_age_txt)" "$C_R"
   else
-    printf 'baked v%s · %s %s—%s' "$BAKED_VERSION" "$T_LATEST" "$C_DIM" "$C_R"
+    printf '%s— · %s%s' "$C_DIM" "$T_NOT_CHECKED" "$C_R"
   fi
 }
+version_value(){
+  printf 'baked v%s · %s %s' "${LIVE_BAKED_VER:-—}" "$T_LATEST" "$(latest_value)"
+}
 banner(){
-  local r_ok=0 t_ok=0 r_state t_state
-  health && r_ok=1
-  cf_alive && t_ok=1
-  if [ "$r_ok" = 1 ]; then r_state="$T_OK"; else r_state="$T_UNHEALTHY"; fi
-  if [ "$TUNNEL_MODE" = off ]; then t_state="$T_TUNNEL_OFF"
-  elif [ "$t_ok" = 1 ]; then t_state="$T_CONNECTED"
-  else t_state="$T_TUNNEL_FAIL"; fi
+  refresh_latest_if_stale
+  detect_live full
+  LAST_SEEN_URL="$LIVE_TUNNEL_URL"
   rail_top "9Router Eggs"
-  grid_line "Router" "$(dot $r_ok) $(id_label "$ACTIVE_ID") · $r_state · ${C_DIM}Node ${NODE_V}${C_R}"
+  grid_line "Router" "$(live_router_txt) · ${C_DIM}Node ${NODE_V}${C_R}"
   grid_line "$T_VERSION" "$(version_value)"
   grid_line "$T_MODE" "$(mode_value)"
-  grid_line "Tunnel" "$(dot $t_ok) ${TUNNEL_MODE} · ${PROTO_EFF} · port ${PORT} · ${t_state}"
+  grid_line "Tunnel" "$(live_tunnel_txt)"
+  grid_line "$T_LANGUAGE_LABEL" "$(live_lang_txt)"
   rail_bot
   if [ "$BOOT_ABORT" = 1 ]; then
     warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"
-  elif [ -n "$TUNNEL_URL" ]; then
+  elif [ -n "$LIVE_TUNNEL_URL" ]; then
     say "${C_B}${T_DASH}${C_R}"
-    link_line "${TUNNEL_URL}/dashboard"
+    link_line "${LIVE_TUNNEL_URL}/dashboard"
     say "${C_B}${T_API}${C_R}"
-    link_line "${TUNNEL_URL}/v1"
+    link_line "${LIVE_TUNNEL_URL}/v1"
     if [ "$TUNNEL_MODE" = quick ]; then
       say "${C_YE}[!]${C_R} ${T_QUICK1}"
-      say "    ${C_DIM}${T_QUICK2}${C_R}"
+      say_wrap "    ${C_DIM}${T_QUICK2}${C_R}"
     fi
   elif [ "$PW_OK" != 1 ]; then
     warn "$T_PW_TUNNEL_OFF"; say "$T_PW_RESTART"
-  elif [ "$TUNNEL_MODE" = named ] && cf_alive; then
+  elif [ "$TUNNEL_MODE" = named ] && [ "$LIVE_CF_ALIVE" = 1 ]; then
     say "$T_NAMED_CONNECTED"; say "$T_NAMED_PUBLIC1"; say "$T_NAMED_PUBLIC2"
   elif [ "$TUNNEL_MODE" = off ]; then
     say "$T_OFF_LOCAL"; say "$T_OFF_LOCAL2"
@@ -1410,7 +1702,11 @@ banner(){
   fi
 }
 show_help(){
+  detect_live light
   rail_top "$T_MENU"
+  grid_line "$T_STATUS" "$(live_router_txt) · Tunnel $(dot "$LIVE_CF_ALIVE")"
+  grid_line "$T_LANGUAGE_LABEL" "$(live_lang_txt)"
+  menu_sep
   menu_line 1 status "$T_M_STATUS"
   menu_line 2 url "$T_M_URL"
   menu_line 3 upgrade "$T_M_UPGRADE"
@@ -1420,55 +1716,107 @@ show_help(){
   menu_line 7 logs "$T_M_LOGS"
   menu_line 8 shell "$T_M_SHELL"
   menu_line 9 clear "$T_M_CLEAR"
+  menu_line 10 language "$T_M_LANGUAGE"
   menu_line 0 help "$T_M_HELP"
   stop_line "$T_M_STOP"
   rail_bot
-  say "${C_DIM}${T_MENU_HINT}${C_R}"
+  say_wrap "${C_DIM}${T_MENU_HINT}${C_R}"
 }
 show_status(){
-  local r_ok=0 t_ok=0 checked_txt free
-  health && r_ok=1; cf_alive && t_ok=1
-  if [ "$LATEST_CHECKED" -gt 0 ] 2>/dev/null; then
-    checked_txt="$(date -d "@$LATEST_CHECKED" '+%Y-%m-%d %H:%M' 2>/dev/null || echo —)"
-  else checked_txt="—"; fi
-  free="$(disk_free_mb)"; case "$free" in ''|*[!0-9]*) free='?';; esac
+  refresh_latest_if_stale
+  detect_live full
+  LAST_SEEN_URL="$LIVE_TUNNEL_URL"
   rail_top "$T_STATUS"
-  grid_line "Router" "$(dot $r_ok) $(id_label "$ACTIVE_ID") · $([ $r_ok = 1 ] && echo "$T_OK" || echo "$T_UNHEALTHY")"
-  grid_line "Health" "127.0.0.1:${PORT}"
+  grid_line "Router" "$(live_router_txt)"
+  grid_line "Health" "127.0.0.1:${PORT} · $([ "$LIVE_HEALTH" = 1 ] && echo "$T_OK" || echo "$T_UNHEALTHY")"
+  grid_line "Tunnel" "$(live_tunnel_txt)"
+  menu_sep
   grid_line "$T_VERSION" "$(version_value)"
   grid_line "$T_MODE" "$(mode_value)"
-  grid_line "$T_CHECKED" "$checked_txt"
-  grid_line "Tunnel" "$(dot $t_ok) ${TUNNEL_MODE} · ${PROTO_EFF} · port ${PORT}"
+  grid_line "Latest" "$(latest_value)"
+  grid_line "$T_LANGUAGE_LABEL" "$(live_lang_txt)"
+  menu_sep
+  [ -n "$LIVE_RAM_TXT" ] && grid_line "RAM" "$LIVE_RAM_TXT"
+  [ -n "$LIVE_DISK_TXT" ] && grid_line "$T_DISK" "$LIVE_DISK_TXT"
+  grid_line "Uptime" "$LIVE_UPTIME_TXT${LIVE_ROUTER_UPTIME_TXT:+ · Router $LIVE_ROUTER_UPTIME_TXT}"
   grid_line "$T_HEAP" "${HEAP} MB (${HEAP_SRC})"
-  grid_line "$T_DISK" "${free} MB ${T_FREE}"
   grid_line "$T_DATA" ".9router/ (${T_PERSISTENT})"
   rail_bot
-  [ -n "$TUNNEL_URL" ] && { say "${C_B}${T_DASH}${C_R}"; link_line "${TUNNEL_URL}/dashboard"; }
+  if [ -n "$LIVE_TUNNEL_URL" ]; then
+    say "${C_B}${T_DASH}${C_R}"; link_line "${LIVE_TUNNEL_URL}/dashboard"
+    say "${C_B}${T_API}${C_R}"; link_line "${LIVE_TUNNEL_URL}/v1"
+  fi
 }
 mask(){ if [ -n "$1" ]; then printf '******** (%s)' "$T_FILLED"; else printf '(%s)' "$T_EMPTY"; fi; }
 show_settings(){
+  detect_live light
   rail_top "$T_SETTINGS"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "INITIAL_PASSWORD" "$(mask "${INITIAL_PASSWORD:-}")"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "TUNNEL_MODE" "$TUNNEL_MODE"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "TUNNEL_TOKEN" "$(mask "${TUNNEL_TOKEN:-}")"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "PUBLIC_URL" "${PUBLIC_URL:-($T_EMPTY)}"
-  printf '%s│%s %-18s %s (%s %s)\n' "$C_CY" "$C_R" "TUNNEL_PROTOCOL" "$PROTO" "$T_EFFECTIVE" "$PROTO_EFF"
-  printf '%s│%s %-18s v%s\n' "$C_CY" "$C_R" "9ROUTER" "$(id_num "$ACTIVE_ID")"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "MODE" "$(mode_value)"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "ENV_VERSION" "$(sanitize_token "$ENV_VERSION" 24)"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "UPDATE_ON_START" "$UPDATE_ON_START_V"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "CLOUDFLARED" "${CF_VERSION:-?}"
-  printf '%s│%s %-18s 9router-yolk (Node %s)\n' "$C_CY" "$C_R" "IMAGE" "$NODE_V"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "CLI_MODE" "$CLI_MODE"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "LANGUAGE" "$LANG_UI"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "CLI_COLOR" "$CLI_COLOR_V"
-  printf '%s│%s %-18s %s\n' "$C_CY" "$C_R" "REQUEST_LOGS" "$REQ_LOGS"
-  printf '%s│%s %-18s %s (%s)\n' "$C_CY" "$C_R" "HEAP_MB" "$HEAP" "$HEAP_SRC"
+  setting_line "INITIAL_PASSWORD" "$(mask "${INITIAL_PASSWORD:-}")"
+  setting_line "TUNNEL_MODE" "$TUNNEL_MODE"
+  setting_line "TUNNEL_TOKEN" "$(mask "${TUNNEL_TOKEN:-}")"
+  setting_line "PUBLIC_URL" "${PUBLIC_URL:-($T_EMPTY)}"
+  setting_line "TUNNEL_PROTOCOL" "$PROTO · $T_EFFECTIVE $PROTO_EFF"
+  setting_line "9ROUTER" "v${LIVE_ACTIVE_VER:-—} · $(live_router_txt)"
+  setting_line "MODE" "$(mode_value)"
+  setting_line "ENV_VERSION" "$(sanitize_token "$ENV_VERSION" 24)"
+  setting_line "UPDATE_ON_START" "$UPDATE_ON_START_V"
+  setting_line "CLOUDFLARED" "${CF_VERSION:-?}"
+  setting_line "IMAGE" "9router-yolk · Node $NODE_V"
+  setting_line "CLI_MODE" "$CLI_MODE"
+  setting_line "LANGUAGE" "$(live_lang_txt)"
+  setting_line "STARTUP_LANGUAGE" "$LANG_ENV"
+  setting_line "CLI_COLOR" "$CLI_COLOR_V"
+  setting_line "REQUEST_LOGS" "$REQ_LOGS"
+  setting_line "HEAP_MB" "$HEAP · $HEAP_SRC"
   rail_bot
-  say "$T_SET_HINT1"; say "$T_SET_HINT2"
-  say "${C_DIM}${T_SET_HINT3}${C_R}"
-  say "${C_DIM}${T_SET_HINT4}${C_R}"
-  say "${C_DIM}${T_SET_HINT5}${C_R}"
+  say_wrap "$T_SET_HINT1"; say_wrap "$T_SET_HINT2"; say_wrap "$T_SET_LANG_HINT"
+  say_wrap "${C_DIM}${T_SET_HINT3}${C_R}"
+  say_wrap "${C_DIM}${T_SET_HINT4}${C_R}"
+  say_wrap "${C_DIM}${T_SET_HINT5}${C_R}"
+}
+# --- menu bahasa: 1 Bahasa Indonesia / 2 English, langsung + persisten ---
+set_language(){ # $1 id|en; berlaku sekarang, tersimpan menang atas Startup
+  LANG_CHOICE="$1"; LANG_UI="$1"; LANG_SRC=menu
+  apply_language
+  if save_state_warn; then
+    say "$(ok_mark) $T_LANG_CHANGED $(lang_name "$LANG_UI") ($LANG_UI)"
+  else
+    warn "$T_LANG_SESSION_ONLY"
+    say "$T_LANG_CHANGED $(lang_name "$LANG_UI") ($LANG_UI)"
+  fi
+}
+lang_line(){ # nomor nama aktif?
+  local mark=""
+  [ "$3" = 1 ] && mark="$(dot 1) $T_ACTIVE"
+  if [ -n "$mark" ]; then printf '%s│%s %s%-2s%s  %-18s %s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$2" "$mark"
+  else printf '%s│%s %s%-2s%s  %s\n' "$C_CY" "$C_R" "$C_CY" "$1" "$C_R" "$2"; fi
+}
+submenu_language(){
+  local line cmd rc
+  while [ "$STOPPING" = 0 ]; do
+    detect_live light
+    rail_top "Language / Bahasa"
+    grid_line "$T_LANGUAGE_LABEL" "$(live_lang_txt)"
+    menu_sep
+    lang_line 1 "Bahasa Indonesia" "$([ "$LANG_UI" = id ] && echo 1 || echo 0)"
+    lang_line 2 "English" "$([ "$LANG_UI" = en ] && echo 1 || echo 0)"
+    menu_sep
+    menu_line 0 back "$T_BACK"
+    rail_bot
+    rail_line "${C_DIM}${T_LANG_HINT1}${C_R}"
+    rail_line "${C_DIM}${T_LANG_HINT2}${C_R}"
+    sub_prompt language
+    read_watchdog sub_prompt language; line="$READ_LINE"; rc="$READ_RC"
+    [ "$rc" -ne 0 ] && [ -z "${line:-}" ] && return 0
+    cmd="$(lower_trim "$line")"
+    case "$cmd" in
+      1|id|indonesia|"bahasa indonesia") set_language id;;
+      2|en|english|inggris) set_language en;;
+      0|back|q|exit|'') return 0;;
+      stop) cleanup; exit 0;;
+      *) unknown_cmd "$cmd";;
+    esac
+  done
 }
 confirm(){ # default No: [y/N]
   confirm_prompt "$1"
@@ -1533,7 +1881,7 @@ do_menu_switch(){ # $1 target id, $2 mode baru, $3 pin versi (bila pin)
   else
     warn "$T_NOT_HEALTHY"
     # Versi belum sehat / restore gagal: tunnel dimatikan.
-    terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+    terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
   fi
   # Router sehat (target/rollback) tapi tunnel OOM-kill saat switch:
   # pulihkan sekarang agar banner menampilkan URL baru.
@@ -1557,18 +1905,19 @@ submenu_upgrade(){
   fi
   local line cmd ver rc dim_latest=0 dim_baked=0
   while [ "$STOPPING" = 0 ]; do
+    detect_live light
     dim_latest=0; dim_baked=0
     if [ "$MODE" = latest ] && [ -n "$LATEST_VER" ] \
-       && [ "$(semver_cmp "$LATEST_VER" "$(id_num "$ACTIVE_ID")")" != 1 ]; then
+       && [ "$(semver_cmp "$LATEST_VER" "${LIVE_ACTIVE_VER:-$(id_num "$ACTIVE_ID")}")" != 1 ]; then
       dim_latest=1
     fi
-    [ "$ACTIVE_ID" = baked ] && [ "$MODE" = baked ] && dim_baked=1
+    [ "$LIVE_ACTIVE_ID" = baked ] && [ "$MODE" = baked ] && dim_baked=1
     rail_top "$T_UPGRADE"
-    grid_line "$T_ACTIVE" "$(id_label "$ACTIVE_ID")"
-    grid_line "$T_BAKED_L" "v$BAKED_VERSION"
-    if [ -n "$LATEST_VER" ]; then grid_line "Latest" "v$LATEST_VER"
-    else grid_line "Latest" "${C_DIM}—${C_R}"; fi
+    grid_line "$T_ACTIVE" "$(live_router_txt)"
+    grid_line "$T_BAKED_L" "v${LIVE_BAKED_VER:-—}"
+    grid_line "Latest" "$(latest_value)"
     grid_line "$T_MODE" "$(mode_value)"
+    grid_line "$T_LANGUAGE_LABEL" "$(live_lang_txt)"
     menu_sep
     menu_line 1 latest "$T_U_LATEST" "$dim_latest"
     menu_line 2 pin "$T_U_PIN"
@@ -1656,7 +2005,7 @@ do_restart_router(){
       warn "$T_PORT_BUSY"
     else
       warn "$T_RESTART_FAIL"
-      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
     fi
   fi
 }
@@ -1679,6 +2028,7 @@ submenu_settings(){
     rail_top "$T_SETTINGS"
     menu_line 1 startup "$T_SET_SUB1"
     menu_line 2 dashboard "$T_SET_SUB2"
+    menu_line 3 language "$T_M_LANGUAGE"
     menu_sep
     menu_line 0 back "$T_BACK"
     rail_bot
@@ -1689,6 +2039,7 @@ submenu_settings(){
     case "$cmd" in
       1) say "$T_SET_HOW1"; say "$T_SET_HOW2"; say "$T_SET_HOW3"; say "$T_SET_HOW4";;
       2) say "$T_SET_HOW5"; say "$T_SET_HOW6"; say "$T_SET_HOW7";;
+      3|language|bahasa) submenu_language; show_settings;;
       0|back|q|exit|'') return 0;;
       stop) cleanup; exit 0;;
       *) unknown_cmd "$cmd";;
@@ -1847,14 +2198,14 @@ boot(){
     else
       warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
     fi
-    terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+    terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
     step_fail "$T_NOT_HEALTHY"
   elif [ "$src" = 4 ]; then
     # Verify gagal: tanpa denylist, restore lalu rollback.
     warn "$T_VERIFY_FAIL $(id_label "$TARGET_ID")"
     if ! snapshot_restore; then
       warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
-      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
       step_fail "$T_NOT_HEALTHY"
     else
       pending_clear; save_state_warn || true
@@ -1863,7 +2214,7 @@ boot(){
         step_warn "$T_ROLLBACK_OK $(id_label "$ACTIVE_ID")"
       else
         step_fail "$T_NOT_HEALTHY"
-        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
       fi
     fi
   elif [ "$started" = 1 ]; then
@@ -1880,7 +2231,7 @@ boot(){
       if ! snapshot_restore; then
         warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
         step_fail "$T_NOT_HEALTHY"
-        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
       else
         rollback_chain "$TARGET_ID" "$old_active"; prc=$?
         if [ "$prc" = 0 ]; then
@@ -1889,7 +2240,7 @@ boot(){
           step_fail "$T_NOT_HEALTHY"
           tail -n 20 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R"
           # Versi belum sehat tidak dibuka ke tunnel.
-          terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+          terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
         fi
       fi
     fi
@@ -1901,7 +2252,7 @@ boot(){
     if ! snapshot_restore; then
       warn "$T_RESTORE_FAIL1"; warn "$T_RESTORE_FAIL2"; BOOT_ABORT=1
       step_fail "$T_NOT_HEALTHY"
-      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+      terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
     else
       rollback_chain "$TARGET_ID" "$old_active"; prc=$?
       if [ "$prc" = 0 ]; then
@@ -1909,7 +2260,7 @@ boot(){
       else
         step_fail "$T_NOT_HEALTHY"
         tail -n 20 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R"
-        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""; rm -f "$URLFILE"
+        terminate "$CF_PID" cloudflared 8; CF_PID=""; TUNNEL_URL=""
       fi
     fi
   fi
@@ -1930,7 +2281,9 @@ boot(){
   if [ "$CLI_MODE" = menu ]; then say ""; show_help; fi
 }
 
-CF_VERSION=""
+# Boot+menu hanya saat dieksekusi langsung (sourced = definisi fungsi
+# saja, dipakai test harness lokal; produksi selalu eksekusi langsung).
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 boot
 [ "$CLI_MODE" = menu ] && prompt
 while [ "$STOPPING" = 0 ]; do
@@ -1953,6 +2306,7 @@ while [ "$STOPPING" = 0 ]; do
     restart-tunnel|6) confirm "$T_RTUNNEL_Q" && do_restart_tunnel;;
     logs|7) submenu_logs;;
     tunnel-logs) tail -n 50 "$CLOG" 2>/dev/null; printf '%s\n' "$C_R";;
+    language|bahasa|lang|10) submenu_language;;
     clear|cls|9)
       if [ "$COLOR_ON" = 1 ]; then printf '\033[2J\033[H'
       else printf '\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n'; fi
@@ -1982,3 +2336,4 @@ while [ "$STOPPING" = 0 ]; do
   esac
   [ "$CLI_MODE" = menu ] && [ "$STOPPING" = 0 ] && prompt
 done
+fi

@@ -23,7 +23,7 @@
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/bash\nset -eu\numask 077\ncd /mnt/server || exit 1\nmkdir -p .9router/db/backups logs .cloudflared .local/9router-versions\n# Snapshot DB sebelum reinstall (server mati saat reinstall), data tidak dihapus.\nif [ -f .9router/db/data.sqlite ]; then\n  cp -a .9router/db/data.sqlite \".9router/db/backups/pre-reinstall-$(date +%Y%m%d%H%M%S).sqlite\" 2>/dev/null || true\n  echo \"Data lama dipertahankan, snapshot DB dibuat.\"\nfi\ncat > .pteroignore <<'IGNORE_EOF'\nlogs/\n*.log\n.9router/.secrets.env\ntunnel-url.txt\n.local/9router-versions/\n.local/9router-snapshot/\nIGNORE_EOF\necho \"INSTALL OK (yolk image: 9Router baked + cloudflared di image; update runtime ke latest saat Start bila UPDATE_ON_START=true)\"\necho \"Tekan Start: CLI + tunnel jalan otomatis.\"\n",
+            "script": "#!/bin/bash\nset -eu\numask 077\ncd /mnt/server || exit 1\nmkdir -p .9router/db/backups logs .cloudflared .local/9router-versions\n# Snapshot DB sebelum reinstall (server mati saat reinstall), data tidak dihapus.\nif [ -f .9router/db/data.sqlite ]; then\n  cp -a .9router/db/data.sqlite \".9router/db/backups/pre-reinstall-$(date +%Y%m%d%H%M%S).sqlite\" 2>/dev/null || true\n  echo \"Data lama dipertahankan, snapshot DB dibuat.\"\nfi\ncat > .pteroignore <<'IGNORE_EOF'\nlogs/\n*.log\n.9router/.secrets.env\n.local/9router-versions/\n.local/9router-snapshot/\nIGNORE_EOF\necho \"INSTALL OK (yolk image: 9Router baked + cloudflared di image; update runtime ke latest saat Start bila UPDATE_ON_START=true)\"\necho \"Tekan Start: CLI + tunnel jalan otomatis.\"\n",
             "container": "ghcr.io/pterodactyl/installers:debian",
             "entrypoint": "bash"
         }
@@ -101,7 +101,7 @@
         },
         {
             "name": "Language / Bahasa",
-            "description": "Bahasa banner dan menu CLI terminal: id atau en. Ubah lalu Restart server.",
+            "description": "Bahasa default awal banner dan menu CLI terminal: id atau en. Di menu CLI, 10 language (perintah language/bahasa) memilih 1 Bahasa Indonesia / 2 English: langsung berlaku tanpa restart, tersimpan persisten, dan menang atas variabel ini setelah dipilih. Ubah variabel ini lalu Restart hanya berpengaruh bila belum ada pilihan menu tersimpan.",
             "env_variable": "LANGUAGE",
             "default_value": "id",
             "user_viewable": true,
