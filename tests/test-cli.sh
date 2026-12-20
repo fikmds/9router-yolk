@@ -224,5 +224,17 @@ for b in bad[:10]: print("WIDTH",b)
 sys.exit(1 if bad else 0)
 PY
 
+# Default bahasa Inggris: egg LANGUAGE=en + fallback CLI en
+python3 - <<'PYEOF' && ok "egg LANGUAGE default en" || bad "egg LANGUAGE default en"
+import json,sys
+d=json.load(open("egg/egg-9router.json"))
+v=[x for x in d["variables"] if x["env_variable"]=="LANGUAGE"][0]
+sys.exit(0 if v["default_value"]=="en" else 1)
+PYEOF
+if grep -q 'LANGUAGE:-en' 9router/9router-egg; then ok "CLI fallback bahasa en"; else bad "CLI fallback bahasa en"; fi
+# Password sync: fungsi + marker HMAC ada, hash lama dibersihkan
+if grep -q 'pw_sync_prepare' 9router/9router-egg && grep -q 'pw_sync_materialize' 9router/9router-egg; then ok "password sync functions"; else bad "password sync functions"; fi
+
+
 printf '\nRESULT pass=%d fail=%d\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

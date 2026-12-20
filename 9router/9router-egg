@@ -33,7 +33,7 @@ export REQUIRE_API_KEY=true
 export TUNNEL_GRACE_PERIOD=5s
 
 # --- Startup settings (capture + normalisasi, default aman di script) ---
-LANG_UI="$(printf '%s' "${LANGUAGE:-id}" | tr 'A-Z' 'a-z')"; case "$LANG_UI" in id|en) ;; *) LANG_UI=id;; esac
+LANG_UI="$(printf '%s' "${LANGUAGE:-en}" | tr 'A-Z' 'a-z')"; case "$LANG_UI" in id|en) ;; *) LANG_UI=en;; esac
 # Startup LANGUAGE = default awal saja. Pilihan bahasa menu tersimpan di
 # state menang atasnya (dibaca dini agar boot pun berbahasa pilihan).
 LANG_ENV="$LANG_UI"; LANG_CHOICE=""; LANG_SRC=startup
@@ -133,7 +133,7 @@ if [ "$LANG_UI" = en ]; then
   T_SET_HINT2="then Restart the server to apply."
   T_SET_HINT3="Provider/model/API key/password:"
   T_SET_HINT4="in the web dashboard Settings menu."
-  T_SET_HINT5="INITIAL_PASSWORD is first login only."
+  T_SET_HINT5="INITIAL_PASSWORD is the login password (synced on Start)."
   T_CANCELLED="Cancelled."; T_CONFIRM_Q="Continue?"
   T_RESTART_Q="Restart 9Router?"; T_RESTART_OK="9Router restart OK."
   T_RESTART_FAIL="9Router restart FAILED, see logs."
@@ -153,9 +153,9 @@ if [ "$LANG_UI" = en ]; then
   T_PW_WEAK="INITIAL_PASSWORD empty/weak (min. 16, common)."
   T_PW_TUNNEL_OFF="Tunnel NOT started. Set it in Startup,"
   T_PW_RESTART="then Restart the server."
-  T_PW_OLD_DB="Old DB without password-seeded marker:"
-  T_PW_OLD_DB2="tunnel OFF. Rotate dashboard password,"
-  T_PW_OLD_DB3="create .9router/.password-seeded, Restart."
+  T_PW_SYNC="Syncing dashboard password from INITIAL_PASSWORD..."
+  T_PW_SYNC_FAIL="Password sync FAILED: tunnel off, fix, Restart."
+  T_PW_SYNC_OK="Dashboard password synced to INITIAL_PASSWORD."
   T_REQ_LOGS="ENABLE_REQUEST_LOGS=true: request bodies"
   T_REQ_LOGS2="are stored on disk. Turn off after debug."
   T_ENV_INVALID="NINEROUTER_VERSION invalid, using baked."
@@ -263,7 +263,7 @@ else
   T_SET_HINT2="Restart server agar berlaku."
   T_SET_HINT3="Provider/model/API key/password dashboard:"
   T_SET_HINT4="di web dashboard menu Settings."
-  T_SET_HINT5="INITIAL_PASSWORD hanya login pertama."
+  T_SET_HINT5="INITIAL_PASSWORD = password login (sync saat Start)."
   T_CANCELLED="Dibatalkan."; T_CONFIRM_Q="Lanjutkan?"
   T_RESTART_Q="Restart 9Router?"; T_RESTART_OK="9Router restart OK."
   T_RESTART_FAIL="9Router restart GAGAL, cek logs."
@@ -283,9 +283,9 @@ else
   T_PW_WEAK="INITIAL_PASSWORD kosong/lemah (min. 16)."
   T_PW_TUNNEL_OFF="Tunnel TIDAK dijalankan. Isi di tab"
   T_PW_RESTART="Startup, lalu Restart server."
-  T_PW_OLD_DB="DB lama tanpa marker password-seeded:"
-  T_PW_OLD_DB2="tunnel OFF. Rotasi password dashboard,"
-  T_PW_OLD_DB3="buat .9router/.password-seeded, Restart."
+  T_PW_SYNC="Sync password dashboard dari INITIAL_PASSWORD..."
+  T_PW_SYNC_FAIL="Sync password GAGAL: tunnel mati, perbaiki, Restart."
+  T_PW_SYNC_OK="Password dashboard tersync ke INITIAL_PASSWORD."
   T_REQ_LOGS="ENABLE_REQUEST_LOGS=true: isi request"
   T_REQ_LOGS2="tersimpan di disk. Matikan setelah debug."
   T_ENV_INVALID="NINEROUTER_VERSION tidak valid, pakai baked."
@@ -841,6 +841,8 @@ snapshot_create(){ # $1 dari-id, $2 ke-id
 }
 snapshot_restore(){
   [ "$SNAP_TAKEN" = 1 ] || return 0
+  # DB hasil restore bisa berisi password lama: marker sync tidak valid.
+  rm -f "$DATA_DIR/.password-sync" 2>/dev/null || true
   [ -d "$SNAP_DIR" ] && [ ! -L "$SNAP_DIR" ] && [ -f "$SNAP_DIR/meta" ] || return 1
   path_ok "$SNAP_DIR" || return 1
   [ -L "$DATA_DIR/db" ] && return 1
@@ -1120,16 +1122,123 @@ password_gate(){
     ''|*password*|*changeme*|*change-me*|*admin*|*qwerty*|*letmein*|*1234*|*abcd*|1111111111111111|0000000000000000) PW_OK=0;;
   esac
   [ "${#pw}" -lt 16 ] && PW_OK=0
-  if [ "$DB_EXISTED" = 1 ] && [ ! -f "$DATA_DIR/.password-seeded" ]; then
-    warn "$T_PW_OLD_DB"; warn "$T_PW_OLD_DB2"; warn "$T_PW_OLD_DB3"
-    PW_OK=0
-  fi
   if [ "$PW_OK" != 1 ]; then
     warn "$T_PW_WEAK"; warn "$T_PW_TUNNEL_OFF"; warn "$T_PW_RESTART"
     TUNNEL_MODE=off
   fi
   if [ "$TUNNEL_MODE" != off ]; then export AUTH_COOKIE_SECURE=true; else export AUTH_COOKIE_SECURE=false; fi
   if [ "$REQ_LOGS" = true ]; then warn "$T_REQ_LOGS"; warn "$T_REQ_LOGS2"; fi
+}
+
+
+# --- sync password dashboard <- INITIAL_PASSWORD ---
+# Upstream: hash password di DB (settings.password) mengalahkan
+# INITIAL_PASSWORD total; tanpa hash, login membandingkan env.
+# Semantik egg: INITIAL_PASSWORD otoritatif saat nilainya BERUBAH
+# (atau adopsi pertama). Marker .password-sync = HMAC(INITIAL) kunci
+# JWT_SECRET; cocok = no-op (password ganti via dashboard dipertahankan).
+# Beda/hilang: hash lama dibersihkan saat router mati (backup dulu),
+# lalu setelah sehat password dimaterialisasi via API resmi
+# (login INITIAL -> PATCH /api/settings -> verifikasi login ulang).
+PW_SYNC_NEEDED=0; PW_SYNC_FAIL=0
+pw_marker_value(){
+  [ -n "${JWT_SECRET:-}" ] && [ -n "${INITIAL_PASSWORD:-}" ] || return 1
+  node -e 'const c=require("crypto");process.stdout.write(c.createHmac("sha256",process.env.JWT_SECRET).update(process.env.INITIAL_PASSWORD).digest("hex"))' 2>/dev/null
+}
+pw_marker_matches(){
+  local want have
+  want="$(pw_marker_value)" || return 1
+  [ -f "$DATA_DIR/.password-sync" ] && [ ! -L "$DATA_DIR/.password-sync" ] || return 1
+  have="$(cat "$DATA_DIR/.password-sync" 2>/dev/null)"
+  [ -n "$want" ] && [ "$have" = "$want" ]
+}
+pw_sync_prepare(){ # router mati, sebelum snapshot/tunnel
+  PW_SYNC_NEEDED=0; PW_SYNC_FAIL=0
+  [ "$PW_OK" = 1 ] || return 0
+  pw_marker_matches && return 0
+  PW_SYNC_NEEDED=1
+  warn "$T_PW_SYNC"
+  PW_SYNC_DB="$DATA_DIR/db/data.sqlite" PW_SYNC_LOCAL="$LOCAL_DIR" node <<'NODE' 2>/dev/null
+const fs=require("fs"),path=require("path");
+const dbPath=process.env.PW_SYNC_DB, local=process.env.PW_SYNC_LOCAL;
+if(!fs.existsSync(dbPath)) process.exit(0);
+const {DatabaseSync}=require("node:sqlite");
+const db=new DatabaseSync(dbPath);
+try{
+  const t=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='settings'").get();
+  if(!t) process.exit(0);
+  const row=db.prepare("SELECT data FROM settings WHERE id=1").get();
+  if(!row) process.exit(0);
+  const data=JSON.parse(row.data);
+  if(data.authMode && data.authMode!=="password") process.exit(0);
+  if(!data.password) process.exit(0);
+  fs.mkdirSync(local,{recursive:true});
+  const stamp=new Date().toISOString().replace(/[^0-9]/g,"").slice(0,14);
+  const bak=path.join(local,"9router-password-backup-"+stamp+".sqlite");
+  db.exec("VACUUM INTO '"+bak.replace(/'/g,"''")+"'");
+  try{fs.chmodSync(bak,0o600);}catch(e){}
+  const olds=fs.readdirSync(local).filter(f=>f.startsWith("9router-password-backup-")).sort();
+  while(olds.length>3){try{fs.unlinkSync(path.join(local,olds.shift()));}catch(e){break;}}
+  data.password=null;
+  db.exec("BEGIN IMMEDIATE");
+  try{
+    db.prepare("UPDATE settings SET data=? WHERE id=1").run(JSON.stringify(data));
+    db.exec("COMMIT");
+  }catch(e){try{db.exec("ROLLBACK");}catch(_){} throw e;}
+  const ok=db.prepare("PRAGMA integrity_check").get();
+  if(!ok || Object.values(ok)[0]!=="ok") process.exit(1);
+}catch(e){process.exit(1);}
+NODE
+  if [ "$?" != 0 ]; then
+    PW_SYNC_FAIL=1; TUNNEL_MODE=off
+    warn "$T_PW_SYNC_FAIL"
+  fi
+  return 0
+}
+pw_sync_materialize(){ # router sehat; satu attempt, tanpa log secret
+  [ "$PW_OK" = 1 ] || return 0
+  [ "$PW_SYNC_FAIL" = 1 ] && return 0
+  pw_marker_matches && return 0
+  health || return 0
+  if PW_SYNC_PORT="$PORT" node <<'NODE' 2>/dev/null
+const base="http://127.0.0.1:"+process.env.PW_SYNC_PORT;
+const pw=process.env.INITIAL_PASSWORD;
+async function login(){
+  const r=await fetch(base+"/api/auth/login",{method:"POST",
+    headers:{"content-type":"application/json"},
+    body:JSON.stringify({password:pw})});
+  const cookie=(r.headers.get("set-cookie")||"").split(";")[0];
+  return {ok:r.ok,cookie};
+}
+(async()=>{
+  const first=await login();
+  if(!first.ok||!first.cookie) process.exit(1);
+  const st=await fetch(base+"/api/auth/status",{headers:{cookie:first.cookie}});
+  const sj=st.ok?await st.json().catch(()=>({})):{};
+  if(sj.hasPassword) process.exit(0);
+  const patch=await fetch(base+"/api/settings",{method:"PATCH",
+    headers:{"content-type":"application/json",cookie:first.cookie},
+    body:JSON.stringify({currentPassword:"",newPassword:pw})});
+  if(!patch.ok) process.exit(1);
+  const again=await login();
+  if(!again.ok) process.exit(1);
+  process.exit(0);
+})().catch(()=>process.exit(1));
+NODE
+  then
+    local want; want="$(pw_marker_value)"
+    if [ -n "$want" ]; then
+      printf '%s\n' "$want" > "$DATA_DIR/.password-sync.tmp" \
+        && chmod 600 "$DATA_DIR/.password-sync.tmp" \
+        && mv "$DATA_DIR/.password-sync.tmp" "$DATA_DIR/.password-sync"
+    fi
+    touch "$DATA_DIR/.password-seeded" 2>/dev/null; chmod 600 "$DATA_DIR/.password-seeded" 2>/dev/null
+    PW_SYNC_NEEDED=0
+    say "      $(ok_mark) $T_PW_SYNC_OK"
+  else
+    warn "$T_PW_SYNC_FAIL"
+  fi
+  return 0
 }
 
 # --- health gate: proses non-zombie + /api/health 200 +
@@ -1382,6 +1491,7 @@ finalize_switch(){ # $1 id yang sehat; marker pending dibersihkan di sini
   if [ "$id" != "$ACTIVE_ID" ]; then PREV_ID="$ACTIVE_ID"; fi
   ACTIVE_ID="$id"; LAST_RUN_ID="$id"
   pending_clear; SNAP_TAKEN=0; BOOT_ABORT=0
+  pw_sync_materialize || true
   save_state_warn; rc=$?
   prune_versions
   return "$rc"
@@ -2134,6 +2244,7 @@ boot(){
     if [ "$CLI_MODE" = menu ]; then say ""; show_help; fi
     return 0
   fi
+  pw_sync_prepare
   resolve_boot_target
   local old_active="$ACTIVE_ID" cand seen=" " prepared="" prc=0
   for cand in "$TARGET_ID" "$old_active" baked; do
@@ -2273,7 +2384,7 @@ boot(){
   banner
   say ""
   if health; then
-    [ "$PW_OK" = 1 ] && touch "$DATA_DIR/.password-seeded" && chmod 600 "$DATA_DIR/.password-seeded"
+    if [ "$PW_OK" = 1 ] && pw_marker_matches; then touch "$DATA_DIR/.password-seeded"; chmod 600 "$DATA_DIR/.password-seeded"; fi
     say "[9ROUTER] READY"
   else
     say "[9ROUTER] NOT READY"
