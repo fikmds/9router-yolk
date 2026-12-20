@@ -1,0 +1,153 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-20T12:47:00+07:00",
+    "name": "9Router Eggs",
+    "author": "admin@gmail.com",
+    "description": "9Router yolk image (Node 24): tekan Start, 9Router + tunnel Cloudflare jalan otomatis, CLI interaktif berwarna di terminal container, link dashboard clickable. Settings konfigurasi lewat tab Startup. Versi 9Router terpin di image; update = image baru.",
+    "features": null,
+    "docker_images": {
+        "9Router Yolk (Node 24)": "ghcr.io/fikmds/9router-yolk:latest",
+        "9Router Yolk 0.6.3 (Node 24)": "ghcr.io/fikmds/9router-yolk:0.6.3"
+    },
+    "file_denylist": [],
+    "startup": "/usr/local/bin/9router-egg",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": [\"[9ROUTER] READY\"], \"strip_ansi\": true}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\nset -eu\numask 077\ncd /mnt/server || exit 1\nmkdir -p .9router/db/backups logs .cloudflared\n# Snapshot DB sebelum reinstall (server mati saat reinstall), data tidak dihapus.\nif [ -f .9router/db/data.sqlite ]; then\n  cp -a .9router/db/data.sqlite \".9router/db/backups/pre-reinstall-$(date +%Y%m%d%H%M%S).sqlite\" 2>/dev/null || true\n  echo \"Data lama dipertahankan, snapshot DB dibuat.\"\nfi\ncat > .pteroignore <<'IGNORE_EOF'\nlogs/\n*.log\n.9router/.secrets.env\ntunnel-url.txt\nIGNORE_EOF\necho \"INSTALL OK (yolk image: 9Router + cloudflared sudah di image, tanpa download)\"\necho \"Tekan Start: CLI + tunnel jalan otomatis.\"\n",
+            "container": "ghcr.io/pterodactyl/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Dashboard Password",
+            "description": "Password login dashboard pertama, minimal 16 karakter, jangan password umum. Hanya seed saat DB kosong; ganti berikutnya di Dashboard Settings. Tunnel tidak jalan bila kosong/lemah. Perlakukan seperti password, jangan bagikan screenshot Startup. Ubah lalu Restart server.",
+            "env_variable": "INITIAL_PASSWORD",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|min:16|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Tunnel Mode",
+            "description": "Mode tunnel Cloudflare. quick = trycloudflare tanpa akun (URL berubah tiap restart, tanpa SSE). named = token + hostname tetap. off = tanpa tunnel. Ubah lalu Restart server.",
+            "env_variable": "TUNNEL_MODE",
+            "default_value": "quick",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:quick,named,off",
+            "field_type": "text"
+        },
+        {
+            "name": "Cloudflare Tunnel Token",
+            "description": "Hanya untuk TUNNEL_MODE=named. Token dari dashboard Cloudflare, hostname diarahkan ke http://127.0.0.1:<port alokasi server>. Perlakukan seperti password, jangan bagikan screenshot Startup. Ubah lalu Restart server.",
+            "env_variable": "TUNNEL_TOKEN",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:4096",
+            "field_type": "text"
+        },
+        {
+            "name": "Public URL (named tunnel)",
+            "description": "Untuk TUNNEL_MODE=named agar link dashboard tampil di console, contoh https://9router.example.com tanpa garis miring di akhir. Kosongkan untuk quick tunnel. Ubah lalu Restart server.",
+            "env_variable": "PUBLIC_URL",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:255|regex:/^https:\\/\\/[A-Za-z0-9.-]+(:[0-9]+)?$/",
+            "field_type": "text"
+        },
+        {
+            "name": "9Router Version",
+            "description": "Versi 9Router terpin di image yolk (saat ini 0.6.3). Nilai ini hanya penanda; update versi = ganti tag image yolk lalu Restart/Reinstall, bukan download runtime.",
+            "env_variable": "NINEROUTER_VERSION",
+            "default_value": "0.6.3",
+            "user_viewable": true,
+            "user_editable": false,
+            "rules": "required|string|max:32|regex:/^[A-Za-z0-9][A-Za-z0-9._-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Update on Start",
+            "description": "Diabaikan di yolk image (update lewat image baru). Dibiarkan ada agar server lama tidak kehilangan variabel.",
+            "env_variable": "UPDATE_ON_START",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": false,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "CLI Mode",
+            "description": "menu = CLI interaktif auto-launch di terminal container. headless = console tanpa prompt, perintah stop tetap dibaca. Ubah lalu Restart server.",
+            "env_variable": "CLI_MODE",
+            "default_value": "menu",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:menu,headless",
+            "field_type": "text"
+        },
+        {
+            "name": "Language / Bahasa",
+            "description": "Bahasa banner dan menu CLI terminal: id atau en. Ubah lalu Restart server.",
+            "env_variable": "LANGUAGE",
+            "default_value": "id",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:id,en",
+            "field_type": "text"
+        },
+        {
+            "name": "CLI Color",
+            "description": "true = terminal berwarna. false = tanpa warna (NO_COLOR juga mematikan). Ubah lalu Restart server.",
+            "env_variable": "CLI_COLOR",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Tunnel Protocol",
+            "description": "Protokol cloudflared: http2 paling stabil di container, auto/quic butuh UDP keluar dan otomatis fallback http2 bila gagal. Ubah lalu Restart server.",
+            "env_variable": "TUNNEL_PROTOCOL",
+            "default_value": "http2",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:http2,auto,quic",
+            "field_type": "text"
+        },
+        {
+            "name": "Enable Request Logs",
+            "description": "true = log isi request/response tersimpan di disk (sensitif, hanya untuk debug, matikan lagi setelahnya). Default false. Ubah lalu Restart server.",
+            "env_variable": "ENABLE_REQUEST_LOGS",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Heap MB",
+            "description": "Batas heap Node dalam MB. 0 = otomatis dari RAM server (disarankan). Nilai manual dibatasi otomatis agar tidak OOM. Ubah lalu Restart server.",
+            "env_variable": "HEAP_MB",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:0|max:4096",
+            "field_type": "text"
+        }
+    ]
+}
