@@ -27,7 +27,7 @@ HEAP_MB_V="${HEAP_MB:-0}"
 unset LANGUAGE TUNNEL_PROTOCOL CLI_COLOR HEAP_MB
 MEM="${SERVER_MEMORY:-768}"; case "$MEM" in ''|*[!0-9]*) MEM=768;; esac
 [ "$MEM" -eq 0 ] && MEM=4480
-HEAP_AUTO=$((MEM-384)); [ "$HEAP_AUTO" -lt 128 ] && HEAP_AUTO=128; [ "$HEAP_AUTO" -gt 4096 ] && HEAP_AUTO=4096
+HEAP_AUTO=$((MEM-512)); [ "$HEAP_AUTO" -lt 128 ] && HEAP_AUTO=128; [ "$HEAP_AUTO" -gt 4096 ] && HEAP_AUTO=4096
 HEAP="$HEAP_AUTO"; HEAP_SRC="auto"
 case "$HEAP_MB_V" in
   ''|*[!0-9]*) ;;
@@ -164,14 +164,14 @@ CF_VERSION="$("$CF" --version 2>/dev/null | head -n1)"
 
 health(){ curl -fsS -m 3 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; }
 router_alive(){ [ -n "$ROUTER_PID" ] && kill -0 "$ROUTER_PID" 2>/dev/null; }
-cf_alive(){ [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null; }
+cf_alive(){ [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null && [ "$(awk '{print $3}' "/proc/${CF_PID}/stat" 2>/dev/null)" != Z ]; }
 
 start_tunnel_once(){
   local proto="$1"
   TUNNEL_URL=""; rm -f "$URLFILE"; : > "$CLOG"
   if [ "$TUNNEL_MODE" = named ]; then
     [ -n "${TUNNEL_TOKEN:-}" ] || return 2
-    env -u INITIAL_PASSWORD -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS TUNNEL_TOKEN="$TUNNEL_TOKEN" "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" run </dev/null >>"$CLOG" 2>&1 &
+    env -u INITIAL_PASSWORD -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS GOMEMLIMIT=96MiB GOGC=50 TUNNEL_TOKEN="$TUNNEL_TOKEN" "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" run </dev/null >>"$CLOG" 2>&1 &
     CF_PID=$!
     local i; for i in $(seq 1 30); do
       if grep -q "Registered tunnel connection" "$CLOG" 2>/dev/null; then
@@ -183,7 +183,7 @@ start_tunnel_once(){
     cf_alive && kill -TERM "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null; CF_PID=""
     return 1
   fi
-  env -u INITIAL_PASSWORD -u TUNNEL_TOKEN -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" --url "http://127.0.0.1:${PORT}" </dev/null >>"$CLOG" 2>&1 &
+  env -u INITIAL_PASSWORD -u TUNNEL_TOKEN -u JWT_SECRET -u API_KEY_SECRET -u MACHINE_ID_SALT -u ENABLE_REQUEST_LOGS GOMEMLIMIT=96MiB GOGC=50 "$CF" --config /dev/null tunnel --no-autoupdate --protocol "$proto" --url "http://127.0.0.1:${PORT}" </dev/null >>"$CLOG" 2>&1 &
   CF_PID=$!
   local i; for i in $(seq 1 35); do
     TUNNEL_URL="$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CLOG" 2>/dev/null | head -n1)"
@@ -323,9 +323,15 @@ do_restart_router(){
   if start_router; then say "$(ok_mark) 9Router restart OK."; else warn "9Router restart GAGAL, cek logs."; fi
 }
 do_restart_tunnel(){
+  # Tunnel-only: JANGAN restart router sehat. Restart router = spike memori
+  # startup yang terbukti OOM-kill cloudflared (rc137) di RAM kecil.
+  # Risiko: BASE_URL/NEXT_PUBLIC_BASE_URL router tetap URL tunnel lama
+  # (basi) sampai router di-restart manual / server Restart; link banner
+  # memakai URL baru, callback/link internal bisa masih menunjuk URL lama.
+  # Tunnel gagal pun router sehat tidak dibunuh.
   terminate "$CF_PID" cloudflared 8; CF_PID=""
+  CF_RETRY=0; WARNED_CF=0
   start_tunnel || true
-  do_restart_router
   banner
   [ "$TUNNEL_MODE" = quick ] && warn "URL lama sudah tidak berlaku."
 }
@@ -394,6 +400,12 @@ else
   warn "Health belum OK, cek menu logs."
   tail -n 20 "$RLOG" 2>/dev/null; printf '%s\n' "$C_R"
 fi
+# Cloudflared bisa OOM-kill saat spike startup router; router sudah idle
+# sekarang, retry tunnel-only SEKALI sebelum banner agar URL tampil.
+if health && [ "$TUNNEL_MODE" != off ] && ! cf_alive; then
+  warn "Tunnel mati setelah 9Router start, retry tunnel-only sekali..."
+  start_tunnel || true
+fi
 banner
 if health; then
   [ "$PW_OK" = 1 ] && touch "$DATA_DIR/.password-seeded" && chmod 600 "$DATA_DIR/.password-seeded"
@@ -403,7 +415,7 @@ else
 fi
 [ "$CLI_MODE" = menu ] && show_help
 
-WARNED_ROUTER=0; WARNED_CF=0
+WARNED_ROUTER=0; WARNED_CF=0; CF_RETRY=0
 [ "$CLI_MODE" = menu ] && prompt
 while [ "$STOPPING" = 0 ]; do
   IFS= read -r -t 15 line; rc=$?
@@ -414,11 +426,20 @@ while [ "$STOPPING" = 0 ]; do
         WARNED_ROUTER=1; say ""; warn "9Router tidak sehat. Ketik restart atau logs."
         [ "$CLI_MODE" = menu ] && prompt
       fi
-      if [ "$TUNNEL_MODE" != off ] && ! cf_alive && [ "$WARNED_CF" = 0 ]; then
+      # Watchdog tunnel-only (jangan restart router: spike OOM).
+      # Maks 5 percobaan beruntun, jeda siklus loop 15 dtk; counter reset
+      # bila cloudflared teramati hidup, lalu baru warn manual.
+      if cf_alive; then CF_RETRY=0; WARNED_CF=0
+      elif [ "$TUNNEL_MODE" != off ] && [ "$CF_RETRY" -lt 5 ]; then
+        CF_RETRY=$((CF_RETRY+1)); say ""
+        warn "Tunnel putus, auto-restart tunnel-only (${CF_RETRY}/5)..."
+        if start_tunnel; then say "$(ok_mark) Tunnel hidup lagi."; banner
+        else warn "Auto-restart tunnel gagal (${CF_RETRY}/5)."; fi
+        [ "$CLI_MODE" = menu ] && prompt
+      elif [ "$TUNNEL_MODE" != off ] && [ "$WARNED_CF" = 0 ]; then
         WARNED_CF=1; say ""; warn "Tunnel putus, URL lama tidak berlaku. Ketik restart-tunnel."
         [ "$CLI_MODE" = menu ] && prompt
       fi
-      cf_alive && WARNED_CF=0
       continue
     else
       [ -z "${line:-}" ] && { sleep 15; continue; }
