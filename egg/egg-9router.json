@@ -7,7 +7,7 @@
     "exported_at": "2026-12-20T12:47:00+07:00",
     "name": "9Router Eggs",
     "author": "admin@gmail.com",
-    "description": "9Router yolk image (Node 24): tekan Start, 9Router + tunnel Cloudflare jalan otomatis, CLI interaktif berwarna di terminal container, link dashboard clickable. Settings konfigurasi lewat tab Startup. Versi 9Router terpin di image; update = image baru.",
+    "description": "9Router yolk image (Node 24): tekan Start, 9Router + tunnel Cloudflare jalan otomatis, CLI interaktif berwarna di terminal container, link dashboard clickable. Settings lewat tab Startup. Default auto-update 9Router ke versi latest saat Start (versi baked di image jadi fallback/rollback); upgrade/downgrade/pin juga bisa dari menu CLI upgrade. Update butuh disk bebas >= estimasi snapshot + 250 MB install; auto-latest berarti percaya rilis npm (kode postinstall bisa membaca .9router).",
     "features": null,
     "docker_images": {
         "9Router Yolk (Node 24)": "ghcr.io/fikmds/9router-yolk:latest",
@@ -23,7 +23,7 @@
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/bash\nset -eu\numask 077\ncd /mnt/server || exit 1\nmkdir -p .9router/db/backups logs .cloudflared\n# Snapshot DB sebelum reinstall (server mati saat reinstall), data tidak dihapus.\nif [ -f .9router/db/data.sqlite ]; then\n  cp -a .9router/db/data.sqlite \".9router/db/backups/pre-reinstall-$(date +%Y%m%d%H%M%S).sqlite\" 2>/dev/null || true\n  echo \"Data lama dipertahankan, snapshot DB dibuat.\"\nfi\ncat > .pteroignore <<'IGNORE_EOF'\nlogs/\n*.log\n.9router/.secrets.env\ntunnel-url.txt\nIGNORE_EOF\necho \"INSTALL OK (yolk image: 9Router + cloudflared sudah di image, tanpa download)\"\necho \"Tekan Start: CLI + tunnel jalan otomatis.\"\n",
+            "script": "#!/bin/bash\nset -eu\numask 077\ncd /mnt/server || exit 1\nmkdir -p .9router/db/backups logs .cloudflared .local/9router-versions\n# Snapshot DB sebelum reinstall (server mati saat reinstall), data tidak dihapus.\nif [ -f .9router/db/data.sqlite ]; then\n  cp -a .9router/db/data.sqlite \".9router/db/backups/pre-reinstall-$(date +%Y%m%d%H%M%S).sqlite\" 2>/dev/null || true\n  echo \"Data lama dipertahankan, snapshot DB dibuat.\"\nfi\ncat > .pteroignore <<'IGNORE_EOF'\nlogs/\n*.log\n.9router/.secrets.env\ntunnel-url.txt\n.local/9router-versions/\n.local/9router-snapshot/\nIGNORE_EOF\necho \"INSTALL OK (yolk image: 9Router baked + cloudflared di image; update runtime ke latest saat Start bila UPDATE_ON_START=true)\"\necho \"Tekan Start: CLI + tunnel jalan otomatis.\"\n",
             "container": "ghcr.io/pterodactyl/installers:debian",
             "entrypoint": "bash"
         }
@@ -66,26 +66,26 @@
             "default_value": "",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "nullable|string|max:255|regex:/^https:\\/\\/[A-Za-z0-9.-]+(:[0-9]+)?$/",
+            "rules": "nullable|string|max:255|regex:/\\Ahttps:\\/\\/[A-Za-z0-9.-]+(:[0-9]+)?\\z/",
             "field_type": "text"
         },
         {
             "name": "9Router Version",
-            "description": "Versi 9Router terpin di image yolk (saat ini 0.6.3). Nilai ini hanya penanda; update versi = ganti tag image yolk lalu Restart/Reinstall, bukan download runtime.",
+            "description": "Versi 9Router: latest = auto-update ke versi terbaru npm saat Start (bila UPDATE_ON_START=true), atau pin versi eksak x.y.z (mis. 0.6.2) untuk upgrade/downgrade tertentu. Pin eksplisit mengalahkan UPDATE_ON_START. Nilai ini hanya nilai awal: pilihan menu CLI upgrade (pin/downgrade/baked) tersimpan persisten dan tidak ditimpa Start berikutnya (CLI memberi peringatan bila env beda dari state aktif). KEAMANAN: auto-latest berarti percaya setiap rilis npm 9router berikutnya; kode postinstall/runtime dari npm berjalan sebagai user container dan bisa membaca .9router (DB + secrets), walau env npm terkunci tanpa password/token. Pin versi eksak atau UPDATE_ON_START=false lebih aman. Snapshot DB+runtime dibuat sebelum ganti versi dan rollback otomatis bila health gagal; proses terburuk bisa ~12 menit. Update butuh disk bebas >= estimasi snapshot + 250 MB install / 100 MB sync (disarankan disk server >=2048 MiB); bila kurang, update dilewati. Ubah lalu Restart server.",
             "env_variable": "NINEROUTER_VERSION",
-            "default_value": "0.6.3",
+            "default_value": "latest",
             "user_viewable": true,
-            "user_editable": false,
-            "rules": "required|string|max:32|regex:/^[A-Za-z0-9][A-Za-z0-9._-]*$/",
+            "user_editable": true,
+            "rules": "required|string|max:32|regex:/\\A(?:latest|(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*))\\z/",
             "field_type": "text"
         },
         {
             "name": "Update on Start",
-            "description": "Diabaikan di yolk image (update lewat image baru). Dibiarkan ada agar server lama tidak kehilangan variabel.",
+            "description": "true = saat Start, cek versi latest 9Router dan auto-update bila lebih baru dari versi aktif (hanya mode latest; pin eksplisit tetap menang). false = tidak auto-update saat Start, update manual lewat menu CLI upgrade. Versi yang gagal health tidak dicoba lagi otomatis. KEAMANAN: auto-latest = percaya setiap rilis npm berikutnya; kode postinstall/runtime npm bisa membaca .9router (DB + secrets). Ada snapshot + rollback otomatis; terburuk ~12 menit. Butuh disk bebas >= estimasi snapshot + 250 MB install. Ubah lalu Restart server.",
             "env_variable": "UPDATE_ON_START",
-            "default_value": "false",
+            "default_value": "true",
             "user_viewable": true,
-            "user_editable": false,
+            "user_editable": true,
             "rules": "required|string|in:true,false",
             "field_type": "text"
         },
